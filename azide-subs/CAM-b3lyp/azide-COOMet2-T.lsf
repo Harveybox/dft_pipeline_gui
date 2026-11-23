@@ -1,0 +1,22 @@
+#!/bin/bash
+#BSUB -J azide-COOMet2-T
+#BSUB -q YOUR_QUEUE
+#BSUB -n 8
+#BSUB -R "span[ptile=8]"
+#BSUB -o %J.out
+#BSUB -e %J.err
+
+module load YOUR_GAUSSIAN_MODULES
+export GAUSS_EXEDIR=/path/to/Gaussian/g16
+export g16root=/path/to/Gaussian
+export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$g16root/g16
+export GAUSS_SCRDIR=/tmp
+source $g16root/g16/bsd/g16.profile
+
+## cd $LSB_SUBCWD
+#dos2unix data.gjf
+INPUTFILE=azide-COOMet2-T.gjf
+## formchk ${INPUTFILE//gjf/chk}
+rm -rf /tmp/${INPUTFILE//gjf/chk}
+
+g16 < $INPUTFILE>${INPUTFILE//gjf/out}

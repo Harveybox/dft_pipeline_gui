@@ -1,0 +1,9 @@
+# Optional dependency for password-based SSH/SFTP in the desktop GUI.
+# SSH-key authentication uses Windows OpenSSH and does not require Paramiko.
+paramiko>=3.4
+
+# Required for SMILES parsing, ETKDGv3 conformer generation, and force-field pre-optimization.
+rdkit>=2024.9.1
+
+# Native local window for the embedded 3Dmol.js structure viewer.
+pywebview>=6.2

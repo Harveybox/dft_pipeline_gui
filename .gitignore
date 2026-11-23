@@ -1,0 +1,25 @@
+.venv/
+__pycache__/
+*.py[cod]
+
+# Local settings and credentials
+config.json
+config_*.json
+*.local.json
+
+# Generated calculations and logs
+runs/
+molecules_with_counterions.csv
+molecules_without_counterions.csv
+*.out
+*.err
+*.chk
+*.fchk
+*.log
+*.tmp
+
+# Local editor and OS files
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini

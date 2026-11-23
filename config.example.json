@@ -1,0 +1,80 @@
+{
+  "settings_note": "S0 optimization, frequency, high-level single point and vertical triplet TD-DFT; verify solvent and cluster paths before submission.",
+  "work_root": "runs",
+  "structure": {
+    "conformers": 8,
+    "embedding_seed": 20261017,
+    "embedding_threads": 1,
+    "fragment_vdw_gap_angstrom": 0.5
+  },
+  "quantum_chemistry": {
+    "optimization_method": "B3LYP",
+    "optimization_basis": "6-311G(d)",
+    "single_point_method": "M062X",
+    "single_point_basis": "def2TZVP",
+    "optimization_solvent_model": "IEFPCM",
+    "optimization_solvent": "water",
+    "optimization_dispersion": "GD3BJ",
+    "single_point_solvent_model": "IEFPCM",
+    "single_point_solvent": "water",
+    "single_point_dispersion": "GD3",
+    "td_solvent_model": "IEFPCM",
+    "td_solvent": "water",
+    "td_dispersion": "GD3",
+    "solvent_model": "IEFPCM",
+    "solvent": "water",
+    "dispersion": "GD3",
+    "integration_grid": null,
+    "cphf_grid": "Fine",
+    "td_approximation": null,
+    "td_nstates": 6,
+    "optimization_force_constants": "CalcFC",
+    "redox_optimization_no_calcfc": false,
+    "optimization_recalc": null,
+    "optimization_cartesian": true,
+    "td_iop_9_40": 4,
+    "td_method": "M062X",
+    "td_basis": "def2TZVP",
+    "td_spin_mode": "triplet"
+  },
+  "resources": {
+    "cores": 40,
+    "memory": "150GB",
+    "span": "span[ptile=40]",
+    "walltime": "",
+    "lsf_directives": []
+  },
+  "cluster": {
+    "queue": "short",
+    "modules": [
+      "mpi/intel/2018.4",
+      "intel/2018.4"
+    ],
+    "gaussian_root": "/share/apps/Gaussian",
+    "gaussian_exedir": "/share/apps/Gaussian/g16",
+    "gaussian_profile": "/share/apps/Gaussian/g16/bsd/g16.profile",
+    "gaussian_command": "g16",
+    "formchk_command": "formchk",
+    "gaussview_command": "",
+    "scratch_root": "/tmp"
+  },
+  "multiwfn": {
+    "executable": "",
+    "run_on_cluster": false,
+    "grid_quality": 2,
+    "load_order": "fchk_first",
+    "workers": 4,
+    "timeout_seconds": 300
+  },
+  "remote": {
+    "host": "172.18.6.10",
+    "user": "bme-yaozm",
+    "port": 18188,
+    "auth_method": "password",
+    "ssh_key": "",
+    "ssh_extra_args": "",
+    "root": "",
+    "bjobs_user": "$USER",
+    "submit_batch_size": 50
+  }
+}
