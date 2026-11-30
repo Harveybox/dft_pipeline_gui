@@ -2,6 +2,24 @@
 
 本项目包含 SMILES 到 Gaussian 输入、LSF 提交、作业管理、结果回收和汇总的工作流。双击 `start_dft_gui.bat` 即可启动图形界面。
 
+### 在新电脑上初始化
+
+本程序需要本机安装 Python，发行文件夹不包含解释器。建议安装 64 位 Python 3.11 或 3.12（包含 pip、Tcl/Tk，勾选 Add Python to PATH），然后双击 `start_dft_gui.bat`。脚本会在本电脑创建 `.venv` 并安装依赖；不要从别的电脑复制 `.venv`。
+
+若遇到 `No suitable Python runtime found`，可能是尚未安装 Python，或启动器请求的版本未安装。更新后的初始化脚本会继续查找 PATH、Python launcher 和常见安装位置，不会因首个版本不存在而直接退出。也可在 PowerShell 中明确指定解释器：
+
+```powershell
+.\start_dft_gui.bat -PythonExe "C:\你的Python安装目录\python.exe"
+```
+
+只检查解释器、不安装依赖或启动 GUI：
+
+```powershell
+.\start_dft_gui.bat -CheckRuntimeOnly
+```
+
+若复制过旧 `.venv` 导致无法启动，先将其改名为 `.venv_old`，再运行初始化；不要改动计算结果目录。
+
 ## 当前计算流程
 
 主流程采用三态自由能路线。每个分子生成七个可独立提交的阶段：
@@ -44,7 +62,7 @@ GUI 使用标签页管理：
 
 ### SSH 连接与离线 summary
 
-密码登录下，一次批量上传、下载或 CLI 操作复用同一个 SSH 连接和 SFTP 通道，不再逐文件重新登录。连接有保活，并在本机串行建立；握手、认证失败或传输中断后停止本次连接操作，不自动重连，也不自动更换 IP。GUI 和 CLI 子进程共享至少 120 秒的连接暂停；这个时间只是客户端的最短等待时间，不表示集群端的限制已经解除。后台状态查询失败立即停止监测，需要手动恢复，已提交作业继续在集群运行。
+密码登录下，一次批量上传、下载或 CLI 操作复用同一个 SSH 连接和 SFTP 通道，不再逐文件重新登录。连接有保活，并在本机串行建立；握手、认证失败或传输中断后停止本次连接操作，不自动重连，也不自动更换 IP。GUI 和 CLI 子进程共享至少 30 秒的连接暂停；这个时间只是客户端的最短等待时间，不表示集群端的限制已经解除。后台状态查询失败立即停止监测，需要手动恢复，已提交作业继续在集群运行。
 
 “结果浏览”可勾选“Summary 仅使用已下载文件（离线，不连接集群）”，使用选中文件对应的本地副本；也可点击“选择本地 .out 生成 summary…”。离线解析不验证密码、不连接集群，同时生成完整和 terse 两份表。匹配不到 LSF 日志时，实际用时留空；在线生成 summary 时，可选 LSF 日志下载失败也会保留 Gaussian 结果。怀疑连接受限时请使用离线功能，避免反复测试不同 IP；是否被封禁需要集群管理员日志确认。
 
@@ -149,7 +167,7 @@ dft_pipeline/runs/collected/<分子ID>/
 .\.venv\Scripts\python.exe -m unittest discover -s .\dft_pipeline\tests -v
 ```
 
-???? benchmark ????? LSF ??????RDKit ??????? SSH/LSF ??????Gaussian ???????Job ID ???Gaussian ?????????? GUI ???????????????????????????????????
+离线单元测试覆盖三态自由能与 benchmark 输入生成、LSF 模板渲染、RDKit 构象与片段摆放、SSH/LSF 模拟连接、Gaussian 输出解析、Job ID 恢复、fallback 谱系校验及 GUI 交互，不连接真实集群。
 
 ## Custom Gaussian input submission
 
@@ -192,8 +210,6 @@ Choose one batch and select **Generate batch brief CSV** to collect finished sta
 The **Open in GaussView** button accepts a selected Gaussian `.out`, `.chk`, or `.fchk`. Set `cluster.gaussview_command` to the GaussView executable, or leave it empty and select the executable when prompted. Remote selections are downloaded first and then opened locally.
 
 Select one or more Gaussian stage `.out` files and choose **Generate summary**; the program uses the saved batch state to find each stage's LSF job ID, matches its numeric `<jobID>.out` in the cluster result listing, and downloads it automatically. You do not need to select LSF files. It writes a detailed `results_summary_*.csv` and a result-only `results_summary_terse_*.csv`. Outputs selected from the same molecule folder are merged into one row. The detailed summary includes route methods and basis sets, optimization convergence and energy, frequency information, high-level single-point energy, solvent and dispersion, Gaussian termination flags, and the first six singlet and triplet excitation energies in eV. The terse version keeps the calculated results and the LSF RUN-to-DONE wall time while omitting method details. That wall time is read from the matched LSF log's `Started at` and `Terminated at` records, so it excludes queue wait. Gaussian elapsed and CPU timing fields are retained by the parser for diagnostics but are not included in the summary tables. If the saved job ID or matching LSF output is unavailable, the wall-time field stays blank. The parser has been checked against the supplied PT-1, PT-9, and PT-12 Gaussian outputs.
-
-## Formatted checkpoints
 
 ## Multiwfn S1/T1 descriptors
 

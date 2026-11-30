@@ -1,50 +1,99 @@
+param(
+    [string]$PythonExe = "",
+    [switch]$CheckRuntimeOnly
+)
+
 $ErrorActionPreference = "Stop"
 $repoRoot = $PSScriptRoot
 $venvPython = Join-Path $repoRoot ".venv\Scripts\python.exe"
 
 function Stop-WithMessage([string]$Message) {
     Write-Host "`n$Message" -ForegroundColor Red
-    Read-Host "Press Enter to close"
     exit 1
 }
 
+function Test-PythonRuntime($Candidate) {
+    # Windows PowerShell treats native stderr as an ErrorRecord. A missing
+    # py -3.11 must not abort discovery of an installed 3.12 or PATH Python.
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = "Continue"
+        $prefix = $Candidate.Prefix
+        $probe = 'import sys, tkinter, venv; assert sys.version_info >= (3, 10); print(sys.executable)'
+        $output = @(& $Candidate.Executable @prefix -c $probe 2>&1)
+        $code = $LASTEXITCODE
+        if ($code -eq 0 -and $output.Count -gt 0) {
+            $runtime = "$($output[-1])".Trim()
+            if (Test-Path -LiteralPath $runtime -PathType Leaf) { return $runtime }
+        }
+    }
+    catch { }
+    finally { $ErrorActionPreference = $previousPreference }
+    return $null
+}
+
 try {
+    if ($PythonExe) {
+        $PythonExe = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PythonExe)
+    }
     Set-Location $repoRoot
 
-    if (-not (Test-Path $venvPython)) {
+    $runtime = $null
+    if (Test-Path $venvPython) {
+        $runtime = Test-PythonRuntime @{ Executable = $venvPython; Prefix = @() }
+        if (-not $runtime) {
+            Stop-WithMessage "The local .venv is not usable on this computer. Rename the .venv folder (for example to .venv_old), then run again. Do not copy a virtual environment from another computer."
+        }
+    }
+    else {
         $candidates = @()
+        if ($PythonExe) {
+            $candidates += @{ Executable = $PythonExe; Prefix = @() }
+        }
+        if ($env:DFT_PYTHON_EXE) {
+            $candidates += @{ Executable = $env:DFT_PYTHON_EXE; Prefix = @() }
+        }
+        $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
+        if ($pythonCommand) {
+            $candidates += @{ Executable = $pythonCommand.Source; Prefix = @() }
+        }
         $pyLauncher = Get-Command py.exe -ErrorAction SilentlyContinue
         if ($pyLauncher) {
             foreach ($version in @("-3.11", "-3.12", "-3.10", "-3")) {
                 $candidates += @{ Executable = $pyLauncher.Source; Prefix = @($version) }
             }
         }
-        $pythonCommand = Get-Command python.exe -ErrorAction SilentlyContinue
-        if ($pythonCommand) {
-            $candidates += @{ Executable = $pythonCommand.Source; Prefix = @() }
-        }
-
-        $selected = $null
-        foreach ($candidate in $candidates) {
-            $prefix = $candidate.Prefix
-            $versionOutput = & $candidate.Executable @prefix --version 2>&1
-            if ($LASTEXITCODE -eq 0 -and "$versionOutput" -match "Python (\d+)\.(\d+)") {
-                if ([int]$Matches[1] -gt 3 -or ([int]$Matches[1] -eq 3 -and [int]$Matches[2] -ge 10)) {
-                    $selected = $candidate
-                    break
+        foreach ($base in @($env:LOCALAPPDATA, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+            if (-not $base) { continue }
+            foreach ($pattern in @("Programs\Python\Python*\python.exe", "Python*\python.exe")) {
+                foreach ($item in Get-ChildItem -Path (Join-Path $base $pattern) -ErrorAction SilentlyContinue) {
+                    $candidates += @{ Executable = $item.FullName; Prefix = @() }
                 }
             }
         }
-
-        if (-not $selected) {
-            Stop-WithMessage "Python 3.10 or newer is required. Install Python from https://www.python.org/downloads/windows/ and enable the Python launcher, then run this file again."
+        foreach ($distribution in @("anaconda3", "miniconda3")) {
+            if ($env:USERPROFILE) {
+                $candidates += @{ Executable = (Join-Path $env:USERPROFILE "$distribution\python.exe"); Prefix = @() }
+            }
         }
 
+        foreach ($candidate in $candidates) {
+            if (-not (Test-Path -LiteralPath $candidate.Executable -PathType Leaf)) { continue }
+            $runtime = Test-PythonRuntime $candidate
+            if ($runtime) { break }
+        }
+
+        if (-not $runtime) {
+            Stop-WithMessage 'No usable Python runtime found. Install 64-bit Python 3.11 or 3.12 from https://www.python.org/downloads/windows/ (including Tcl/Tk and pip), then run again. Or pass -PythonExe "C:\path\to\python.exe".'
+        }
+
+        Write-Host "Using Python: $runtime"
+        if ($CheckRuntimeOnly) { exit 0 }
         Write-Host "Creating the local virtual environment..."
-        $prefix = $selected.Prefix
-        & $selected.Executable @prefix -m venv (Join-Path $repoRoot ".venv")
+        & $runtime -m venv (Join-Path $repoRoot ".venv")
         if ($LASTEXITCODE -ne 0) { Stop-WithMessage "Could not create the virtual environment." }
     }
+    if ($CheckRuntimeOnly) { Write-Host "Using Python: $runtime"; exit 0 }
 
     $requirementsPath = Join-Path $repoRoot "requirements.txt"
     $requirementsHash = (Get-FileHash $requirementsPath -Algorithm SHA256).Hash

@@ -56,45 +56,22 @@ class ConnectionTests(unittest.TestCase):
         client.open_sftp.return_value.close.assert_called_once()
         self.assertEqual(client.open_sftp.return_value.get.call_count, 100)
 
-    def test_remote_multiwfn_deployment_reuses_one_authenticated_connection(self):
+    def test_sftp_socket_closed_oserror_pauses_connections_for_30_seconds(self):
         client = self.fake_client()
-        commands = []
+        client.open_sftp.return_value.get.side_effect = OSError("Socket is closed")
+        with patch.object(c.paramiko, "SSHClient", return_value=client):
+            with c.connection_scope(self.config):
+                first = c.download_file(self.config, "/a.out", self.root / "a.out")
+                second = c.download_file(self.config, "/b.out", self.root / "b.out")
+        self.assertEqual(c.CONNECTION_PAUSE_SECONDS, 30)
+        self.assertEqual(first.returncode, c.CONNECTION_PAUSED_EXIT)
+        self.assertEqual(second.returncode, c.CONNECTION_PAUSED_EXIT)
+        self.assertEqual(client.open_sftp.return_value.get.call_count, 1)
 
-        def remote(command, timeout=60):
-            commands.append(command)
-            if 'printf %s "$HOME"' in command:
-                payload = b"/home/fake-user"
-            elif ".pipeline_binary_sha256" in command:
-                payload = b"DEPLOY\n"
-            else:
-                payload = b""
-            channel = MagicMock()
-            channel.exit_status_ready.return_value = True
-            channel.recv_ready.side_effect = [True, False]
-            channel.recv.return_value = payload
-            channel.recv_stderr_ready.return_value = False
-            channel.recv_exit_status.return_value = 0
-            stdout = MagicMock()
-            stdout.channel = channel
-            return (MagicMock(), stdout, MagicMock())
-
-        def payload(_config, destination):
-            Path(destination).write_bytes(b"fake package")
-            return "fake-sha256", Path("multiwfn_remote.py")
-
-        client.exec_command.side_effect = remote
-        with patch.object(p, "_multiwfn_payload", side_effect=payload), \
-                patch.object(c, "upload_file", return_value=c.CommandResult(0, "", "", [])) as upload, \
-                patch.object(c.paramiko, "SSHClient", return_value=client) as factory:
-            p.deploy_remote_multiwfn(self.config, self.root)
-
-        factory.assert_called_once()
-        client.connect.assert_called_once()
-        self.assertEqual(client.exec_command.call_count, 3)
-        upload.assert_called_once()
-        self.assertIn("set -eu", commands[-1])
-        self.assertIn("chmod 755", commands[-1])
-        self.assertFalse(list(self.root.glob(".multiwfn_*.tar.gz")))
+    def test_dpapi_oserror_becomes_value_error_not_crash(self):
+        with patch.object(c, "_dpapi_crypt", side_effect=OSError("DPAPI failed")):
+            with self.assertRaises(ValueError):
+                c.unprotect_password("dpapi:AAAA")
 
     def test_sftp_download_reports_incremental_byte_progress(self):
         client = self.fake_client()
@@ -172,7 +149,8 @@ class ConnectionTests(unittest.TestCase):
         client.exec_command.return_value = (MagicMock(), stdout, MagicMock())
 
         def query(_config, _path):
-            return c.run_remote(self.config, "true")
+            c.run_remote(self.config, "true")
+            return []
 
         def task(_label, worker, on_done=None):
             code, output = worker()

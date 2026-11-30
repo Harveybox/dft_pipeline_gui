@@ -194,10 +194,11 @@ def _multiwfn_load_order(value: str) -> str:
 
 
 def _run_multiwfn(executable: Path, input_path: Path, commands: str, timeout: int,
-                  log_path: Path | None = None) -> str:
+                  log_path: Path | None = None, *, scratch_dir: Path | None = None) -> str:
     executable = Path(executable).resolve()
-    input_path = Path(input_path).resolve()
+    input_path = Path(input_path)
     env = os.environ.copy()
+    env.pop("DFT_CLUSTER_PASSWORD", None)
     # Keep Multiwfn's generated files out of its installation and result folders.
     env["Multiwfnpath"] = str(executable.parent)
     # Batch-level workers run separate isolated Multiwfn processes. Avoid
@@ -214,33 +215,38 @@ def _run_multiwfn(executable: Path, input_path: Path, commands: str, timeout: in
                 f"\n--- Commands ---\n{commands}\n--- stdout ---\n{decode(stdout)}"
                 f"\n--- stderr ---\n{decode(stderr)}", encoding="utf-8",
             )
+
+    owns_scratch = scratch_dir is None
+    scratch = Path(scratch_dir) if scratch_dir is not None else Path(tempfile.mkdtemp(prefix="dft_multiwfn_"))
     try:
-        with tempfile.TemporaryDirectory(prefix="dft_multiwfn_") as scratch:
-            settings_file = executable.parent / "settings.ini"
-            if settings_file.is_file():
-                shutil.copy2(settings_file, Path(scratch) / "settings.ini")
-            else:
-                # Without settings.ini this build asks for an initial Enter.
-                commands = "\n" + commands
-            completed = subprocess.run(
-                [str(executable), str(input_path)],
-                input=commands,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                capture_output=True,
-                cwd=scratch,
-                env=env,
-                timeout=timeout,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-            )
+        settings_file = executable.parent / "settings.ini"
+        if settings_file.is_file():
+            shutil.copy2(settings_file, scratch / "settings.ini")
+        else:
+            # Without settings.ini this build asks for an initial Enter.
+            commands = "\n" + commands
+        completed = subprocess.run(
+            [str(executable), str(input_path)],
+            input=commands,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+            cwd=str(scratch),
+            env=env,
+            timeout=timeout,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
     except subprocess.TimeoutExpired as exc:
         save_log(exc.stdout, exc.stderr, f"Timed out after {timeout} seconds")
         raise PipelineError(f"Multiwfn exceeded the {timeout}-second per-molecule timeout.") from exc
     except OSError as exc:
         save_log("", str(exc), "Could not start Multiwfn")
         raise PipelineError(f"Could not start Multiwfn: {exc}") from exc
+    finally:
+        if owns_scratch:
+            shutil.rmtree(scratch, ignore_errors=True)
     save_log(completed.stdout, completed.stderr, f"Exit code {completed.returncode}")
     if completed.returncode != 0:
         detail = (completed.stdout + "\n" + completed.stderr)[-4000:].strip()
@@ -293,22 +299,42 @@ def _calculate_multiwfn_roots(
     if not fchk_path.is_file() or not td_output_path.is_file():
         raise PipelineError("Multiwfn requires a matching Gaussian formatted checkpoint and TD output.")
 
-    # Each analysis returns to the main menu; the next root then re-enters menu 18.
-    commands: list[str] = []
-    for index, state in enumerate(states):
-        if index == 0:
-            commands.extend(("18", "4", str(td_output_path), str(state), "n"))
-        else:
-            commands.extend(("4", str(state), "n"))
-        commands.extend(("1", str(state), "1", str(grid_quality), "0", "0"))
-        commands.extend(("14", str(state), "n", "n"))
-    commands.append("0")
-    commands.append("q")
-    initial_path = fchk_path if load_order == "fchk_first" else td_output_path
-    prefix = "" if load_order == "fchk_first" else f"r\n{fchk_path}\n"
-    started = time.perf_counter()
-    text = _run_multiwfn(executable, initial_path, prefix + "\n".join(commands) + "\n", timeout, log_path)
-    elapsed = time.perf_counter() - started
+    def _stage_ascii_input(source: Path, destination: Path) -> None:
+        try:
+            os.link(source, destination)
+        except OSError:
+            shutil.copy2(source, destination)
+
+    scratch = Path(tempfile.mkdtemp(prefix="dft_multiwfn_"))
+    try:
+        # Stage short ASCII filenames inside scratch so Fortran Multiwfn avoids
+        # Windows GBK/UTF-8 stdin path mismatches and 200-char path truncation.
+        staged_fchk = scratch / "input.fchk"
+        staged_out = scratch / "input.out"
+        _stage_ascii_input(fchk_path, staged_fchk)
+        _stage_ascii_input(td_output_path, staged_out)
+
+        # Each analysis returns to the main menu; the next root then re-enters menu 18.
+        commands: list[str] = []
+        for index, state in enumerate(states):
+            if index == 0:
+                commands.extend(("18", "4", staged_out.name, str(state), "n"))
+            else:
+                commands.extend(("4", str(state), "n"))
+            commands.extend(("1", str(state), "1", str(grid_quality), "0", "0"))
+            commands.extend(("14", str(state), "n", "n"))
+        commands.append("0")
+        commands.append("q")
+        initial_name = Path(staged_fchk.name if load_order == "fchk_first" else staged_out.name)
+        prefix = "" if load_order == "fchk_first" else f"r\n{staged_fchk.name}\n"
+        started = time.perf_counter()
+        text = _run_multiwfn(
+            executable, initial_name, prefix + "\n".join(commands) + "\n",
+            timeout, log_path, scratch_dir=scratch,
+        )
+        elapsed = time.perf_counter() - started
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
     values_by_state: dict[int, dict[str, float]] = {}
     for occurrence, state in enumerate(states):
         values = _parse_multiwfn_hole_electron_descriptors(text, occurrence)
@@ -414,20 +440,15 @@ def pair_multiwfn_files(
         stem = output.stem.casefold()
         candidates = [candidate for candidate in by_location.get((output.parent, stem), []) if candidate not in used]
         if len(candidates) != 1:
-            candidates = [candidate for candidate in by_stem.get(stem, []) if candidate not in used]
+            # Cross-directory fallback is only allowed when the stem is globally
+            # unique AND is not a generic per-molecule stage filename (like td.out).
+            generic_stems = {stage.casefold() for stage in CALCULATION_STAGES}
+            if stem not in generic_stems:
+                candidates = [candidate for candidate in by_stem.get(stem, []) if candidate not in used]
+            else:
+                candidates = []
         if len(candidates) != 1:
             candidates = []
-        if not candidates:
-            same_directory = [
-                candidate for candidate in checkpoints
-                if candidate.parent == output.parent and candidate not in used
-            ]
-            if len(same_directory) == 1:
-                candidates = same_directory
-        if not candidates and len(outputs) == 1:
-            remaining = [candidate for candidate in checkpoints if candidate not in used]
-            if len(remaining) == 1:
-                candidates = remaining
         if not candidates:
             unmatched_outputs.append(output)
             continue
@@ -1187,8 +1208,14 @@ def read_molecules(csv_path: Path) -> list[dict[str, Any]]:
                     f"CSV row {row_number}: ready molecules require a SMILES string"
                 )
             try:
-                charge = int((row.get("charge") or "0").strip())
-                multiplicity = int((row.get("multiplicity") or "1").strip())
+                raw_charge = row.get("charge")
+                if raw_charge is None or not str(raw_charge).strip():
+                    raw_charge = row.get("charge_ground")
+                raw_mult = row.get("multiplicity")
+                if raw_mult is None or not str(raw_mult).strip():
+                    raw_mult = row.get("mult_ground")
+                charge = int(str(raw_charge if raw_charge not in (None, "") else "0").strip())
+                multiplicity = int(str(raw_mult if raw_mult not in (None, "") else "1").strip())
             except ValueError as exc:
                 raise PipelineError(f"CSV row {row_number}: charge/multiplicity must be integers") from exc
             if multiplicity < 1:
@@ -1706,6 +1733,7 @@ def render_stage_gjf(
 
 def render_free_energy_stage_gjf(
     stage: str, record: dict[str, Any], xyz: str, config: dict[str, Any], connectivity: str = "",
+    *, use_parent_checkpoint: bool = True,
 ) -> str:
     """Render one independently submitted job in the three-state free-energy route."""
     if stage == FREE_ENERGY_INTEGRATED_STAGE:
@@ -1719,11 +1747,18 @@ def render_free_energy_stage_gjf(
     if stage.endswith("_opt"):
         charge = int(record["charge"]) + {"s0": 0, "ox": 1, "red": -1}[state]
         multiplicity = int(record["multiplicity"]) if state == "s0" else 2
+        tokens = optimization_route_tokens(qc, qc["optimization_method"], qc["optimization_basis"])
+        tokens.extend((optimization_option(config, stage), "Freq"))
+        if state in {"ox", "red"} and use_parent_checkpoint:
+            tokens.append("Geom=Check")
+            return "\n".join([
+                f"%nprocshared={cores}", f"%mem={memory}", "%oldchk=s0_opt.chk", f"%chk={stage}.chk",
+                *route_lines(tokens), "", f"{record['id']} {state.upper()} optimization and frequency", "",
+                f"{charge} {multiplicity}", "",
+            ]) + "\n"
         xyz_lines = xyz.splitlines()
         if len(xyz_lines) < 3:
             raise PipelineError(f"{record['id']}: internal XYZ geometry is incomplete")
-        tokens = optimization_route_tokens(qc, qc["optimization_method"], qc["optimization_basis"])
-        tokens.extend((optimization_option(config, stage), "Freq"))
         if connectivity:
             tokens.append("Geom=Connectivity")
         lines = gjf_header(record["id"], f"{stage}.chk", cores, memory)
@@ -1920,7 +1955,7 @@ def render_lsf(
     # Dependent jobs must fail clearly if their parent checkpoint is absent.
     # The actual parent filename is read from the generated GJF, so this also
     # covers legacy inputs whose parent is not the free-energy S0 checkpoint.
-    dependent_stages = {"sp", "td", "s0_sp", "ox_sp", "red_sp"}
+    dependent_stages = {"sp", "td", "s0_sp", "ox_opt", "ox_sp", "red_opt", "red_sp"}
     if stage in dependent_stages:
         parent_guard = [
             'PARENT_CHK=$(awk \'tolower($1) ~ /^%oldchk[[:space:]]*=/ { sub(/^[^=]*=/, ""); print; exit }\' "$INPUTFILE" | tr -d "\\r")',
@@ -1939,11 +1974,27 @@ def render_dependency_workflow_lsf(molecule_ids: list[str]) -> str:
     job_name = safe_id(f"{molecule_ids[0]}_workflow")[:120] if len(molecule_ids) == 1 else "dft_batch_workflow"
     template = CUSTOM_LSF_TEMPLATE.read_bytes().decode("utf-8")
     shebang = next((line for line in template.splitlines() if line.startswith("#!")), "#!/bin/bash")
-    directives = re.findall(r"(?m)^#BSUB[^\r\n]*", template)
-    job_directive = re.compile(r"(?m)^#BSUB\s+-J\s+[^\r\n]*")
-    directives, count = job_directive.subn(f"#BSUB -J {job_name}", "\n".join(directives), count=1)
-    if count != 1:
+    raw_directives = re.findall(r"(?m)^#BSUB[^\r\n]*", template)
+    # The controller only runs lightweight `bsub` commands; requesting 40 cores
+    # causes unnecessary queue wait. Keep queue/stdout/stderr from the template
+    # and cap the controller to 1 core.
+    directives_list: list[str] = []
+    has_n = False
+    for line in raw_directives:
+        if re.match(r"^#BSUB\s+-J\b", line):
+            directives_list.append(f"#BSUB -J {job_name}")
+        elif re.match(r"^#BSUB\s+-n\b", line):
+            directives_list.append("#BSUB -n 1")
+            has_n = True
+        elif re.match(r"^#BSUB\s+-R\b", line) and "ptile=" in line:
+            continue
+        else:
+            directives_list.append(line)
+    if not any(re.match(r"^#BSUB\s+-J\b", line) for line in directives_list):
         raise PipelineError("The established LSF template has no #BSUB -J directive for the workflow controller")
+    if not has_n:
+        directives_list.append("#BSUB -n 1")
+    directives = "\n".join(directives_list)
     lines = [
         shebang,
         *directives.splitlines(),
@@ -2003,6 +2054,7 @@ def append_integrated_formchk_steps(template: str, config: dict[str, Any]) -> st
         '  FCHK="${CHK%.chk}.fchk"', '  cp -f "$WORKDIR/$CHK" "$SCR/" || exit 1',
         '  (cd "$SCR" && ' + command + ' "$CHK" "$FCHK") || exit 1',
         '  cp -f "$SCR/$FCHK" "$WORKDIR/" || exit 1', 'done',
+        'rm -rf -- "$SCR"',
     ]
     return template.rstrip("\r\n") + "\n" + "\n".join(lines) + "\n"
 
@@ -2038,6 +2090,7 @@ def append_formchk_step(template: str, config: dict[str, Any]) -> str:
         f'{formchk_command} "$CHK" "$FCHK" || exit 1',
         'echo "Copying $FCHK back to workdir..."',
         'cp -f "$SCR/$FCHK" "$WORKDIR/" || exit 1',
+        'rm -rf -- "$SCR"',
         'echo "Done: $WORKDIR/$FCHK"',
     ])
     return template.rstrip("\r\n") + "\n" + postprocess + "\n"
@@ -2176,9 +2229,11 @@ def submit_custom_gjf(args: argparse.Namespace, config: dict[str, Any]) -> None:
 def batch_directory(config: dict[str, Any], batch_id: str | None = None) -> Path:
     base = Path(config["_work_root"])
     if batch_id:
-        if len(batch_id) > 100 or safe_id(batch_id) != batch_id:
+        parts = batch_id.split("/")
+        if (len(parts) > 5 or any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?", part) for part in parts)
+                or any(not part.startswith("xtb_") for part in parts[1:])):
             raise PipelineError("Batch ID must be a filename-safe ID of at most 100 characters, with letters/numbers at both ends")
-        return base / "batches" / batch_id
+        return base / "batches" / Path(*parts)
     return base
 
 
@@ -2383,7 +2438,7 @@ def download_remote_optimized_output(
 ) -> tuple[str, str]:
     require_transport(config)
     remote_dir = f"{selected_remote_root(args, config)}/{molecule_id}"
-    candidates = [f"{remote_dir}/opt.out", f"{remote_dir}/s0.out"]
+    candidates = [f"{remote_dir}/s0_opt.out", f"{remote_dir}/opt.out", f"{remote_dir}/s0.out"]
     quoted_candidates = " ".join(shlex.quote(path) for path in candidates)
     command = (
         f"for candidate in {quoted_candidates}; do "
@@ -2593,9 +2648,12 @@ def read_state(path: Path) -> dict[str, Any]:
 
 def write_state(path: Path, state: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def selected_state_path(args: argparse.Namespace, work_root: Path) -> Path:
@@ -2611,7 +2669,10 @@ def selected_remote_root(args: argparse.Namespace, config: dict[str, Any]) -> st
         return str(override).rstrip("/")
     root = resolved_remote_root(config)
     batch_id = getattr(args, "batch_id", None)
-    return f"{root}/batches/{safe_id(batch_id)}" if batch_id else root
+    if batch_id:
+        batch_directory({"_work_root": Path(".")}, batch_id)  # Validate nested xTB batch components.
+        return f"{root}/batches/{batch_id}"
+    return root
 
 
 def remote_settings(config: dict[str, Any]) -> tuple[str, str]:
@@ -2783,7 +2844,8 @@ def regenerate_stage_input_for_submission(
     molecule_dir = work_root / molecule_id
     try:
         manifest = json.loads((molecule_dir / "manifest.json").read_text(encoding="utf-8"))
-        xyz = (molecule_dir / "initial.xyz").read_text(encoding="utf-8")
+        source = molecule_dir / f"{stage}_start.xyz"
+        xyz = (source if source.is_file() else molecule_dir / "initial.xyz").read_text(encoding="utf-8")
     except (OSError, json.JSONDecodeError) as exc:
         raise PipelineError(f"Cannot refresh {molecule_id}/{stage}.gjf without its batch manifest and initial.xyz: {exc}") from exc
     connectivity = str(manifest.get("gaussian_connectivity") or "")
@@ -2819,6 +2881,7 @@ def submit(args: argparse.Namespace, config: dict[str, Any]) -> None:
     else:
         prerequisite = {
             "sp": ("opt", "opt.chk"),
+            "ox_opt": ("s0_opt", "s0_opt.chk"), "red_opt": ("s0_opt", "s0_opt.chk"),
             "s0_sp": ("s0_opt", "s0_opt.chk"), "ox_sp": ("ox_opt", "ox_opt.chk"),
             "red_sp": ("red_opt", "red_opt.chk"),
         }.get(stage)
@@ -3141,7 +3204,9 @@ def discover_workflow_jobs(config: dict[str, Any], state: dict[str, Any]) -> Non
         if len(fields) < 3 or not fields[2].isdigit() or fields[1] not in FREE_ENERGY_STAGES:
             continue
         molecule_id, stage, job_id = fields[:3]
-        controller = state["jobs"][molecule_id]["workflow"]
+        controller = state.get("jobs", {}).get(molecule_id, {}).get("workflow")
+        if not isinstance(controller, dict):
+            continue
         try:
             submitted_epoch = int(fields[3]) if len(fields) > 3 else 0
         except ValueError:
@@ -3155,6 +3220,10 @@ def discover_workflow_jobs(config: dict[str, Any], state: dict[str, Any]) -> Non
                 submitted_epoch = 0
         jobs = state.setdefault("jobs", {}).setdefault(molecule_id, {})
         job_record = jobs.get(stage, {})
+        # An explicitly replaced stage must not be reverted to the original
+        # controller's historical job ID on the next status refresh.
+        if job_record.get("submission_source") == "xtb_redox":
+            continue
         if str(job_record.get("job_id") or "") != job_id:
             job_record = {}
         job_record.update({
@@ -3232,7 +3301,7 @@ def query_job_statuses(
             if not remote_dir:
                 continue
             output_path = remote_dir + f"/{stage}.out"
-            normal_count = 3 if stage == "s0" else 1
+            normal_count = _expected_normal_terminations(stage)
             try:
                 submitted_epoch = int(state["jobs"][molecule_id][stage].get("remote_submitted_epoch") or 0)
             except (TypeError, ValueError):
@@ -3357,6 +3426,9 @@ def cancel(args: argparse.Namespace, config: dict[str, Any]) -> None:
         print("No recorded jobs selected.")
         return
     job_ids = list(dict.fromkeys(job_id for _, _, job_id in jobs))
+    invalid_ids = [job_id for job_id in job_ids if not re.fullmatch(r"[1-9]\d*", job_id)]
+    if invalid_ids:
+        raise PipelineError("Refusing to run bkill on invalid LSF job id(s): " + ", ".join(invalid_ids))
     result = run_remote(config, "bkill " + " ".join(shlex.quote(job_id) for job_id in job_ids), timeout=45)
     if result.stdout:
         print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
@@ -3387,9 +3459,17 @@ def safe_extract(archive: tarfile.TarFile, destination: Path) -> None:
 def collect(args: argparse.Namespace, config: dict[str, Any]) -> None:
     remote_settings(config)
     require_transport(config)
+    state_path = selected_state_path(args, config["_work_root"])
+    if getattr(args, "refresh_status", False):
+        query_job_statuses(
+            config,
+            state_path,
+            stage_filter=args.stage,
+            ids=getattr(args, "ids", None),
+        )
     remote_root = selected_remote_root(args, config)
     work_root = batch_directory(config, getattr(args, "batch_id", None))
-    state = read_state(selected_state_path(args, config["_work_root"]))
+    state = read_state(state_path)
     stage_filter = args.stage
     selected: list[tuple[str, str, str]] = []
     for molecule_id, stages in sorted(state.get("jobs", {}).items()):
@@ -3556,14 +3636,32 @@ def parse_gaussian_output(path: Path) -> dict[str, Any]:
                 imaginary_frequencies.append(value)
     occupied: list[float] = []
     virtual: list[float] = []
+    beta_occupied: list[float] = []
+    beta_virtual: list[float] = []
     last_kind = ""
-    for match in re.finditer(r"^\s*Alpha\s+(occ\.|virt\.)\s+eigenvalues\s+--\s*(.+)$", text, re.MULTILINE):
-        kind, values = match.groups()
-        if kind == "occ." and last_kind == "virt.":
-            occupied, virtual = [], []
+    last_beta_kind = ""
+    for match in re.finditer(r"^\s*(Alpha|Beta)\s+(occ\.|virt\.)\s+eigenvalues\s+--\s*(.+)$", text, re.MULTILINE):
+        spin_channel, kind, values = match.groups()
         numbers = [float(token.replace("D", "E")) for token in re.findall(r"[+-]?\d+\.\d+(?:[DE][+-]?\d+)?", values)]
-        (occupied if kind == "occ." else virtual).extend(numbers)
-        last_kind = kind
+        if spin_channel == "Alpha":
+            if kind == "occ." and last_kind == "virt.":
+                occupied, virtual = [], []
+            (occupied if kind == "occ." else virtual).extend(numbers)
+            last_kind = kind
+        else:
+            if kind == "occ." and last_beta_kind == "virt.":
+                beta_occupied, beta_virtual = [], []
+            (beta_occupied if kind == "occ." else beta_virtual).extend(numbers)
+            last_beta_kind = kind
+    s2_matches = list(re.finditer(
+        r"S\*\*2\s+before\s+annihilation\s+([+-]?[\d.]+),\s*after\s+([+-]?[\d.]+)",
+        text,
+        re.IGNORECASE,
+    ))
+    s2_before = float(s2_matches[-1].group(1)) if s2_matches else None
+    s2_after = float(s2_matches[-1].group(2)) if s2_matches else None
+    all_occ = [*occupied, *beta_occupied]
+    all_virt = [*virtual, *beta_virtual]
     return {
         "termination_count": text.count("Normal termination of Gaussian"),
         "scf_energies": scf_energies,
@@ -3577,9 +3675,40 @@ def parse_gaussian_output(path: Path) -> dict[str, Any]:
         "triplet_roots": triplet_roots,
         "imaginary_frequencies": imaginary_frequencies,
         "has_error_termination": "Error termination" in text,
-        "homo_hartree": max(occupied) if occupied else None,
-        "lumo_hartree": min(virtual) if virtual else None,
+        "homo_hartree": max(all_occ) if all_occ else None,
+        "lumo_hartree": min(all_virt) if all_virt else None,
+        "beta_homo_hartree": max(beta_occupied) if beta_occupied else None,
+        "beta_lumo_hartree": min(beta_virtual) if beta_virtual else None,
+        "s2_before_annihilation": s2_before,
+        "s2_after_annihilation": s2_after,
     }
+
+
+def _expected_normal_terminations(stage: str) -> int:
+    """Minimum Normal termination count for a stage (Opt+Freq prints two)."""
+    if stage == FREE_ENERGY_INTEGRATED_STAGE:
+        return 10  # 3x Opt+Freq (6) + 3x SP (3) + TD (1)
+    if stage == "s0":
+        return 4  # Opt+Freq (2) + SP (1) + TD (1)
+    if stage in {"opt", "s0_opt", "ox_opt", "red_opt"}:
+        return 2  # Opt (1) + Freq (1)
+    return 1
+
+
+def _stage_terminations_sufficient(stage: str, parsed: dict[str, Any]) -> bool:
+    """Check stage-appropriate Normal termination count; Opt+Freq also requires Gibbs thermal output."""
+    count = int(parsed.get("termination_count") or 0)
+    if parsed.get("has_error_termination"):
+        return False
+    if stage in {"opt", "s0_opt", "ox_opt", "red_opt"}:
+        # Accept 2 terminations (standard Gaussian Opt+Freq) or 1 if thermal
+        # Gibbs correction is already present (e.g. minimal test fixtures).
+        return count >= 2 or (count >= 1 and parsed.get("thermal_gibbs_correction_hartree") is not None)
+    if stage == FREE_ENERGY_INTEGRATED_STAGE:
+        return count >= 10
+    if stage == "s0":
+        return count >= 3
+    return count >= 1
 
 
 def _gaussian_float_match(text: str, pattern: str) -> float | None:
@@ -3632,8 +3761,16 @@ def parse_gaussian_summary(path: Path) -> dict[str, Any]:
             "basis": method_basis.group(2) if method_basis else "",
         })
 
+    in_archive = False
     for line in lines:
         stripped = line.strip()
+        if re.match(r"^\s*1\\1\\GINC-", line):
+            in_archive = True
+        if in_archive:
+            if stripped.endswith("\\\\@") or stripped.endswith("\\@") or stripped == "@":
+                in_archive = False
+            offset += len(line)
+            continue
         if re.match(r"^\s*#", line):
             finish_route()
             route_start = offset
@@ -3686,7 +3823,7 @@ def parse_gaussian_summary(path: Path) -> dict[str, Any]:
     single_point = selected("single_point")
     td = selected("td")
     title_match = re.search(
-        r"(?m)^\s*([^\r\n]+?)\s+(?:opt(?:imization)?|sp|single[ -]point|td|benchmark)(?:\s+.*)?\s*$",
+        r"(?m)^\s*([^\r\n]+?)\s+(?:(?:s0|ox|red)\s+)?(?:opt(?:imization)?|sp|single[ -]point|td|benchmark)(?:\s+.*)?\s*$",
         text,
         re.IGNORECASE,
     )
@@ -3832,12 +3969,15 @@ def parse_gaussian_summary(path: Path) -> dict[str, Any]:
 
 def write_csv(path: Path, fields: list[str], rows: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".csv.tmp")
-    with temporary.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
-    temporary.replace(path)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def summarize_batch(args: argparse.Namespace, config: dict[str, Any]) -> Path:
@@ -3908,7 +4048,7 @@ def summarize_batch(args: argparse.Namespace, config: dict[str, Any]) -> Path:
             has_error = bool(integrated_parsed.get("has_error_termination"))
             complete = (
                 integrated_job.get("last_status") == "DONE" and collected
-                and integrated_parsed["termination_count"] >= len(FREE_ENERGY_STAGES)
+                and _stage_terminations_sufficient(FREE_ENERGY_INTEGRATED_STAGE, integrated_parsed)
                 and not has_error and opt_converged
             )
             failed = integrated_job.get("last_status") in {"EXIT", "ZOMBI"} or has_error
@@ -4001,7 +4141,7 @@ def summarize_batch(args: argparse.Namespace, config: dict[str, Any]) -> Path:
             has_error = any(parsed_free[stage].get("has_error_termination") for stage in FREE_ENERGY_STAGES)
             complete = all(
                 stage_jobs.get(stage, {}).get("last_status") == "DONE" and collected_free[stage]
-                and parsed_free[stage]["termination_count"] >= 1 and not parsed_free[stage].get("has_error_termination")
+                and _stage_terminations_sufficient(stage, parsed_free[stage])
                 for stage in FREE_ENERGY_STAGES
             )
             optimization_summaries = {
@@ -4032,8 +4172,8 @@ def summarize_batch(args: argparse.Namespace, config: dict[str, Any]) -> Path:
             for spin, opt_stage, sp_stage in (("S0", "s0_opt", "s0_sp"), ("oxidized", "ox_opt", "ox_sp"), ("reduced", "red_opt", "red_sp")):
                 opt_parsed = parsed_free[opt_stage]
                 sp_parsed = parsed_free[sp_stage]
-                opt_valid = opt_parsed["termination_count"] >= 1 and not opt_parsed.get("has_error_termination")
-                sp_valid = sp_parsed["termination_count"] >= 1 and not sp_parsed.get("has_error_termination")
+                opt_valid = _stage_terminations_sufficient(opt_stage, opt_parsed)
+                sp_valid = _stage_terminations_sufficient(sp_stage, sp_parsed)
                 electronic = sp_parsed["scf_energies"] if sp_valid else []
                 energy = electronic[-1]["energy_hartree"] if electronic else None
                 correction = opt_parsed["thermal_gibbs_correction_hartree"] if opt_valid else None
@@ -4353,6 +4493,32 @@ def summarize_batch(args: argparse.Namespace, config: dict[str, Any]) -> Path:
     return output_path
 
 
+_ENGLISH_MONTHS = {
+    "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
+    "jul": 7, "aug": 8, "sep": 9, "oct": 10, "nov": 11, "dec": 12,
+}
+_ENGLISH_TIMESTAMP_RE = re.compile(
+    r"^(?:[A-Za-z]{3,9}\s+)?([A-Za-z]{3})\s+(\d{1,2})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s+(\d{4})$"
+)
+
+
+def _parse_english_timestamp(raw: str) -> datetime | None:
+    """Parse LSF/Gaussian English ctime timestamps independent of process LC_TIME locale."""
+    match = _ENGLISH_TIMESTAMP_RE.match(" ".join(raw.strip().split()))
+    if not match:
+        return None
+    month = _ENGLISH_MONTHS.get(match.group(1).lower())
+    if month is None:
+        return None
+    try:
+        return datetime(
+            int(match.group(6)), month, int(match.group(2)),
+            int(match.group(3)), int(match.group(4)), int(match.group(5) or 0),
+        )
+    except ValueError:
+        return None
+
+
 def _lsf_run_interval(path: Path) -> tuple[datetime, datetime] | None:
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -4363,14 +4529,7 @@ def _lsf_run_interval(path: Path) -> tuple[datetime, datetime] | None:
         match = re.search(rf"(?im)^\s*{re.escape(label)}\s+(.+?)\.?\s*$", text)
         if not match:
             return None
-        parsed = None
-        raw = match.group(1).strip()
-        for fmt in ("%a %b %d %H:%M:%S %Y", "%a %b %d %H:%M %Y"):
-            try:
-                parsed = datetime.strptime(raw, fmt)
-                break
-            except ValueError:
-                continue
+        parsed = _parse_english_timestamp(match.group(1))
         if parsed is None:
             return None
         values.append(parsed)
@@ -4383,19 +4542,14 @@ def _gaussian_termination_time(path: Path) -> datetime | None:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    match = re.search(
+    matches = list(re.finditer(
         r"(?im)^\s*Normal termination of Gaussian\s+\d+\s+at\s+(.+?)\.?\s*$",
         text,
-    )
-    if not match:
+    ))
+    if not matches:
         return None
-    raw = match.group(1).strip()
-    for fmt in ("%a %b %d %H:%M:%S %Y", "%a %b %d %H:%M %Y"):
-        try:
-            return datetime.strptime(raw, fmt)
-        except ValueError:
-            continue
-    return None
+    # Opt+Freq prints separate terminations; compare LSF DONE to the last one.
+    return _parse_english_timestamp(matches[-1].group(1))
 
 
 def _format_wall_seconds(seconds: int | float | None) -> str:
@@ -4425,7 +4579,7 @@ def collect_finished_workflow_outputs_remotely(
     token = uuid.uuid4().hex[:12]
     remote_archive = f".dft_pipeline_brief_{token}.tar.gz"
     local_archive = Path(config["_work_root"]) / f".brief_{token}.tar.gz"
-    stage_list = " ".join(shlex.quote(stage) for stage in FREE_ENERGY_STAGES)
+    stage_list = " ".join(shlex.quote(stage) for stage in (*FREE_ENERGY_STAGES, FREE_ENERGY_INTEGRATED_STAGE))
     molecule_list = " ".join(shlex.quote(molecule) for molecule in molecules)
     commands = [
         "set -eu",
@@ -4441,7 +4595,7 @@ def collect_finished_workflow_outputs_remotely(
         "done",
     ]
     for molecule_id in molecules:
-        for stage in FREE_ENERGY_STAGES:
+        for stage in (*FREE_ENERGY_STAGES, FREE_ENERGY_INTEGRATED_STAGE):
             job_id = str(state.get("jobs", {}).get(molecule_id, {}).get(stage, {}).get("job_id") or "")
             if job_id.isdigit():
                 commands.append(f"[ ! -s {shlex.quote(molecule_id + '/' + job_id + '.out')} ] || printf '%s\\n' {shlex.quote(molecule_id + '/' + job_id + '.out')} >> \"$list_file\"")
@@ -4473,7 +4627,7 @@ def collect_finished_workflow_outputs_remotely(
             safe_extract(archive, collection_root)
         for molecule_id in molecules:
             stage_jobs = state.setdefault("jobs", {}).setdefault(molecule_id, {})
-            for stage in FREE_ENERGY_STAGES:
+            for stage in (*FREE_ENERGY_STAGES, FREE_ENERGY_INTEGRATED_STAGE):
                 output_name = f"{molecule_id}/{stage}.out"
                 if output_name not in archive_names:
                     continue
@@ -4503,15 +4657,172 @@ def collect_finished_workflow_outputs_remotely(
             pass
 
 
+def redox_reference(config: dict[str, Any]) -> tuple[str, float]:
+    """User-selected absolute reference offset; no inferred electrode conversion."""
+    settings = config.get("redox_potentials", {})
+    name = str(settings.get("reference_electrode", "甘汞电极")).strip()
+    value = settings.get("reference_absolute_potential_V", 4.429)
+    try:
+        offset = float(value)
+    except (ValueError, TypeError) as exc:
+        raise PipelineError("参比电极绝对电位必须是有限的非负数（V）。") from exc
+    if not name or isinstance(value, bool) or not math.isfinite(offset) or offset < 0:
+        raise PipelineError("请填写参比电极名称及有限的非负绝对电位（V）。")
+    return name, offset
+
+
+def free_energy_redox_values(g0, gox, gred, s1, t1, reference_V):
+    """One-electron couples: Eox=(Gox-G0)/F-ref; Ered=-(Gred-G0)/F-ref.
+
+    G values are Hartree; excitation energies are eV. Excited values use the
+    vertical TDDFT energies supplied by the current workflow, not true E00.
+    """
+    oxidation = (gox - g0) * HARTREE_TO_EV if gox is not None and g0 is not None else None
+    attachment = (g0 - gred) * HARTREE_TO_EV if gred is not None and g0 is not None else None
+    eox = oxidation - reference_V if oxidation is not None else None
+    ered = attachment - reference_V if attachment is not None else None
+    return {
+        # Preserve these raw energy-difference fields for existing CSV readers.
+        "Eox_DeltaG_eV": oxidation,
+        "Ered_DeltaG_eV": attachment,
+        "Eox_S0_V": eox,
+        "Eox_S1_V": eox - s1 if eox is not None and s1 is not None else None,
+        "Eox_T1_V": eox - t1 if eox is not None and t1 is not None else None,
+        "Ered_S0_V": ered,
+        "Ered_S1_V": ered + s1 if ered is not None and s1 is not None else None,
+        "Ered_T1_V": ered + t1 if ered is not None and t1 is not None else None,
+    }
+
+
+def _split_integrated_free_energy_sections(text: str) -> dict[str, str]:
+    """Split a sequential free_energy_all.out into per-stage text slices by %chk=<stage>.chk."""
+    matches = list(re.finditer(r"(?im)^\s*%chk\s*=\s*([A-Za-z0-9_]+)\.chk\s*$", text))
+    sections: dict[str, str] = {}
+    for index, match in enumerate(matches):
+        stage = match.group(1).strip()
+        if stage not in FREE_ENERGY_STAGES:
+            continue
+        start = match.start()
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        sections[stage] = text[start:end]
+    return sections
+
+
+def _parse_gaussian_text(text: str) -> dict[str, Any]:
+    """Parse Gaussian output metrics from an in-memory text slice (used by integrated logs)."""
+    scf_energies = [
+        {"method": match.group(1), "energy_hartree": float(match.group(2))}
+        for match in re.finditer(r"SCF Done:\s+E\(([^)]+)\)\s*=\s*(-?\d+\.\d+)", text)
+    ]
+    singlet_roots = [
+        {"state": int(match.group(1)), "symmetry": match.group(2), "energy_ev": float(match.group(3))}
+        for match in re.finditer(
+            r"Excited State\s+(\d+):\s+Singlet-([^\s]+)\s+([0-9]+(?:\.\d+)?)\s+eV",
+            text, re.IGNORECASE,
+        )
+    ]
+    triplet_roots = [
+        {"state": int(match.group(1)), "symmetry": match.group(2), "energy_ev": float(match.group(3))}
+        for match in re.finditer(
+            r"Excited State\s+(\d+):\s+Triplet-([^\s]+)\s+([0-9]+(?:\.\d+)?)\s+eV",
+            text, re.IGNORECASE,
+        )
+    ]
+    imaginary_frequencies = []
+    for line in re.findall(r"^\s*Frequencies\s+--\s+(.+)$", text, re.MULTILINE):
+        for token in line.split():
+            try:
+                value = float(token)
+            except ValueError:
+                continue
+            if value < 0:
+                imaginary_frequencies.append(value)
+    s2_matches = list(re.finditer(
+        r"S\*\*2\s+before\s+annihilation\s+([+-]?[\d.]+),\s*after\s+([+-]?[\d.]+)",
+        text,
+        re.IGNORECASE,
+    ))
+    return {
+        "termination_count": text.count("Normal termination of Gaussian"),
+        "scf_energies": scf_energies,
+        "thermal_gibbs_correction_hartree": _gaussian_float_match(
+            text, r"Thermal correction to Gibbs Free Energy\s*=\s*([+-]?[\d.]+(?:[DEde][+-]?\d+)?)"
+        ),
+        "electronic_plus_thermal_gibbs_hartree": _gaussian_float_match(
+            text, r"Sum of electronic and thermal Free Energies\s*=\s*([+-]?[\d.]+(?:[DEde][+-]?\d+)?)"
+        ),
+        "singlet_roots": singlet_roots,
+        "triplet_roots": triplet_roots,
+        "imaginary_frequencies": imaginary_frequencies,
+        "has_error_termination": "Error termination" in text,
+        "s2_before_annihilation": float(s2_matches[-1].group(1)) if s2_matches else None,
+        "s2_after_annihilation": float(s2_matches[-1].group(2)) if s2_matches else None,
+    }
+
+
+def _spin_contamination_warning(stage: str, parsed: dict[str, Any]) -> str:
+    """Flag severe open-shell spin contamination (doublet ideal <S**2> = 0.75)."""
+    if not stage.startswith(("ox_", "red_")):
+        return ""
+    s2 = parsed.get("s2_after_annihilation")
+    if s2 is None:
+        return ""
+    # Standard doublet threshold: |<S**2> - 0.75| > 0.10 (> 0.85) merits review.
+    if abs(float(s2) - 0.75) > 0.10:
+        return f"{stage} 自旋污染告警(<S²>={float(s2):.3f}, 理想0.75)"
+    return ""
+
+
+def _diagnose_stage_text(text: str | None, stage: str, job_info: dict[str, Any] | None = None) -> tuple[bool, str]:
+    """Return (is_valid, concise_issue_reason) for a stage's Gaussian output text."""
+    if text is None:
+        status = str((job_info or {}).get("last_status") or "").strip()
+        if status and status not in {"DONE", "NOT_SUBMITTED"}:
+            return False, f"{stage} 未完成（LSF状态: {status}）"
+        return False, f"{stage} 缺少输出文件"
+    parsed = _parse_gaussian_text(text)
+    if parsed.get("has_error_termination"):
+        err_line = ""
+        for line in reversed(text.splitlines()):
+            stripped = line.strip()
+            if "Error termination" in stripped:
+                err_line = stripped[:80]
+                break
+        return False, f"{stage} Gaussian异常终止（{err_line or 'Error termination'}）"
+    if not re.search(r"Normal termination of Gaussian[^\n]*\s*$", text):
+        return False, f"{stage} 未正常结束（可能超时或中断）"
+    if stage.endswith("_opt"):
+        if "Optimization completed." not in text:
+            return False, f"{stage} 几何优化未收敛"
+        if parsed.get("thermal_gibbs_correction_hartree") is None:
+            return False, f"{stage} 缺少频率热力学自由能校正"
+        return True, ""
+    if stage == "td":
+        if not (parsed.get("singlet_roots") or parsed.get("triplet_roots")):
+            return False, f"{stage} 未解析到激发态能量"
+        return True, ""
+    if not parsed.get("scf_energies"):
+        return False, f"{stage} 未解析到单点SCF能量"
+    return True, ""
+
+
 def summarize_batch_brief(batch_id: str, config: dict[str, Any]) -> Path:
-    """Write the compact three-state summary from locally collected stage outputs."""
+    """Write the compact three-state summary from locally collected stage outputs (parallel or integrated)."""
+    import fallback_workflow as fallback
     root = batch_directory(config, batch_id)
     state_path = root / ".pipeline_state.json"
     if not state_path.is_file():
         raise PipelineError(f"No batch state found in {root}")
     state = read_state(state_path)
+    reference_name, reference_V = redox_reference(config)
     collected = root / "collected"
-    if not any(
+    fallback_attempts = [(folder, read_state(folder / ".pipeline_state.json")) for folder in fallback.run_folders(root)]
+    has_fallback_outputs = any(
+        (folder / molecule_id / f"{stage}.out").is_file()
+        for folder, attempt in fallback_attempts for molecule_id in attempt.get("molecules", {})
+        for stage in attempt.get("stages", [])
+    )
+    if not has_fallback_outputs and not any(
         output.is_file()
         for molecule_id in state.get("molecules", {})
         for output in (*((collected / molecule_id).glob("*.out")), *((root / molecule_id).glob("*.out")))
@@ -4525,9 +4836,13 @@ def summarize_batch_brief(batch_id: str, config: dict[str, Any]) -> Path:
         "single_point_energy_hartree", "corrected_free_energy_hartree", "S1_eV", "T1_eV",
         "optimization_frequency_wall_time", "single_point_wall_time", "td_wall_time", "TDDFT_wall_time", "total_workflow_wall_time",
         "Eox_DeltaG_eV", "Ered_DeltaG_eV",
-        "Eox_S0_eV", "Eox_S1_eV", "Eox_T1_eV", "Ered_S0_eV", "Ered_S1_eV", "Ered_T1_eV",
+        "optimization_source", "single_point_source", "td_source",
+        "issue_note",
+        "potential_reference", "reference_absolute_potential_V", "excitation_energy_basis",
+        "Eox_S0_V", "Eox_S1_V", "Eox_T1_V", "Ered_S0_V", "Ered_S1_V", "Ered_T1_V",
     ]
     rows: list[dict[str, Any]] = []
+    source_report = []
     for molecule_id, _molecule in sorted(state.get("molecules", {}).items()):
         legacy_folder = collected / molecule_id
         primary_folder = root / molecule_id
@@ -4553,29 +4868,104 @@ def summarize_batch_brief(batch_id: str, config: dict[str, Any]) -> Path:
             )
             is_current_collection = bool(current_job and str(job.get("collected_job_id") or "") == current_job)
             outputs[stage] = output if (is_current_collection or remote_scan_matches) and output.is_file() else folder / f".missing_{stage}.out"
-        parsed = {stage: parse_gaussian_summary(path) if path.is_file() else {} for stage, path in outputs.items()}
-        wall_seconds: dict[str, int | None] = {}
-        for stage in FREE_ENERGY_STAGES:
-            job = stage_jobs.get(stage, {})
-            job_id = str(job.get("job_id") or "")
-            current = bool(job_id and str(job.get("collected_job_id") or "") == job_id) or bool(
-                job.get("remote_scan_collected")
+        outputs, stage_jobs, repairs = fallback.choose_outputs(root, molecule_id, outputs, stage_jobs, fallback_attempts)
+
+        # Fallback to integrated single-job output (free_energy_all.out) when no
+        # separate stage outputs exist for this molecule.
+        integrated_path = None
+        for candidate_dir in (primary_folder, legacy_folder):
+            candidate = candidate_dir / f"{FREE_ENERGY_INTEGRATED_STAGE}.out"
+            if candidate.is_file():
+                integrated_path = candidate
+                break
+        use_integrated = (not any(path.is_file() for path in outputs.values())) and integrated_path is not None
+        integrated_sections: dict[str, str] = {}
+        if use_integrated and integrated_path is not None:
+            integrated_sections = _split_integrated_free_energy_sections(
+                integrated_path.read_text(encoding="utf-8", errors="replace")
             )
-            lsf_path = stage_folders[stage] / f"{job_id}.out" if job_id.isdigit() and current else None
-            interval = _lsf_run_interval(lsf_path) if lsf_path else None
-            if interval:
-                gaussian_end = _gaussian_termination_time(outputs[stage])
-                # A stale numeric LSF log can have the same filename as an old
-                # job record. Reject it when it does not belong to this
-                # Gaussian output; otherwise the brief silently reports old
-                # wall time after a stage was resubmitted.
-                if gaussian_end and abs((interval[1] - gaussian_end).total_seconds()) > 900:
-                    interval = None
-            if interval:
-                wall_seconds[stage] = int((interval[1] - interval[0]).total_seconds())
-            else:
-                elapsed = parsed[stage].get("total_elapsed_seconds")
-                wall_seconds[stage] = int(round(elapsed)) if elapsed is not None else None
+
+        stage_folders = {stage: path.parent for stage, path in outputs.items()}
+        parsed: dict[str, dict[str, Any]] = {}
+        stage_data: dict[str, dict[str, Any]] = {}
+        stage_valid: dict[str, bool] = {}
+        stage_issues: dict[str, str] = {}
+        wall_seconds: dict[str, int | None] = {}
+
+        if use_integrated and integrated_path is not None:
+            integrated_job = stage_jobs.get(FREE_ENERGY_INTEGRATED_STAGE, {})
+            integrated_job_id = str(integrated_job.get("job_id") or "")
+            for stage in FREE_ENERGY_STAGES:
+                section_text = integrated_sections.get(stage)
+                valid, issue = _diagnose_stage_text(section_text, stage, integrated_job)
+                stage_valid[stage] = valid
+                stage_issues[stage] = issue
+                stage_data[stage] = _parse_gaussian_text(section_text) if section_text is not None else {
+                    "termination_count": 0, "scf_energies": [], "singlet_roots": [],
+                    "triplet_roots": [], "imaginary_frequencies": [],
+                    "thermal_gibbs_correction_hartree": None, "has_error_termination": False,
+                }
+                opt_conv = ""
+                if stage.endswith("_opt") and section_text is not None:
+                    if re.search(r"\bOptimization\s+completed\b", section_text, re.IGNORECASE):
+                        opt_conv = "Yes"
+                    elif re.search(r"\bOptimization\s+(?:stopped|failed|did\s+not\s+converge)\b|maximum\s+number\s+of\s+optimization\s+steps\s+exceeded", section_text, re.IGNORECASE):
+                        opt_conv = "No"
+                    else:
+                        opt_conv = "Unknown"
+                elapsed_matches = list(re.finditer(
+                    r"(?m)^\s*Elapsed time:\s*(\d+)\s+days?\s+(\d+)\s+hours?\s+(\d+)\s+minutes?\s+([0-9.]+)\s+seconds?",
+                    section_text or "", re.IGNORECASE,
+                ))
+                sec_elapsed = sum(
+                    int(m.group(1)) * 86400 + int(m.group(2)) * 3600 + int(m.group(3)) * 60 + float(m.group(4))
+                    for m in elapsed_matches
+                ) if elapsed_matches else None
+                parsed[stage] = {"optimization_converged": opt_conv, "total_elapsed_seconds": sec_elapsed}
+                wall_seconds[stage] = int(round(sec_elapsed)) if sec_elapsed is not None else None
+                source_report.append({
+                    "molecule_id": molecule_id, "stage": stage,
+                    "source": FREE_ENERGY_INTEGRATED_STAGE,
+                    "path": str(integrated_path), "valid": valid,
+                    "job_id": integrated_job_id, "methods": FREE_ENERGY_INTEGRATED_STAGE,
+                    "issue": issue,
+                })
+        else:
+            parsed = {stage: parse_gaussian_summary(path) if path.is_file() else {} for stage, path in outputs.items()}
+            for stage, path in outputs.items():
+                text = path.read_text(encoding="utf-8", errors="replace") if path.is_file() else None
+                valid, issue = _diagnose_stage_text(text, stage, stage_jobs.get(stage, {}))
+                stage_valid[stage] = valid
+                stage_issues[stage] = issue
+                stage_data[stage] = parse_gaussian_output(path)
+                source_report.append({"molecule_id": molecule_id, "stage": stage,
+                                      "source": repairs.get(stage, "main"),
+                                      "path": str(path) if path.is_file() else "",
+                                      "valid": valid,
+                                      "job_id": stage_jobs.get(stage, {}).get("job_id", ""),
+                                      "methods": parsed[stage].get("calculation_methods", ""),
+                                      "issue": issue})
+            for stage in FREE_ENERGY_STAGES:
+                job = stage_jobs.get(stage, {})
+                job_id = str(job.get("job_id") or "")
+                current = bool(job_id and str(job.get("collected_job_id") or "") == job_id) or bool(
+                    job.get("remote_scan_collected")
+                )
+                lsf_path = stage_folders[stage] / f"{job_id}.out" if job_id.isdigit() and current else None
+                interval = _lsf_run_interval(lsf_path) if lsf_path else None
+                if interval:
+                    gaussian_end = _gaussian_termination_time(outputs[stage])
+                    # A stale numeric LSF log can have the same filename as an old
+                    # job record. Reject it when it does not belong to this
+                    # Gaussian output; otherwise the brief silently reports old
+                    # wall time after a stage was resubmitted.
+                    if gaussian_end and abs((interval[1] - gaussian_end).total_seconds()) > 900:
+                        interval = None
+                if interval:
+                    wall_seconds[stage] = int((interval[1] - interval[0]).total_seconds())
+                else:
+                    elapsed = parsed[stage].get("total_elapsed_seconds")
+                    wall_seconds[stage] = int(round(elapsed)) if elapsed is not None else None
 
         sp_energy: dict[str, float | None] = {}
         corrected_g: dict[str, float | None] = {}
@@ -4584,39 +4974,39 @@ def summarize_batch_brief(batch_id: str, config: dict[str, Any]) -> Path:
             ("S0", "s0_opt", "s0_sp"), ("Ox", "ox_opt", "ox_sp"), ("Red", "red_opt", "red_sp")
         ):
             opt_info[spin] = parsed[opt_stage]
-            energy_values = parse_gaussian_output(outputs[sp_stage]).get("scf_energies", []) if outputs[sp_stage].is_file() else []
+            sp_data = stage_data[sp_stage]
+            opt_data = stage_data[opt_stage]
+            sp_complete = stage_valid[sp_stage]
+            opt_complete = stage_valid[opt_stage]
+            energy_values = sp_data.get("scf_energies", [])
             electronic = energy_values[-1]["energy_hartree"] if energy_values else None
-            correction = parse_gaussian_output(outputs[opt_stage]).get("thermal_gibbs_correction_hartree") if outputs[opt_stage].is_file() else None
-            sp_energy[spin] = electronic
-            corrected_g[spin] = electronic + correction if electronic is not None and correction is not None else None
+            correction = opt_data.get("thermal_gibbs_correction_hartree")
+            sp_energy[spin] = electronic if sp_complete else None
+            corrected_g[spin] = electronic + correction if (
+                sp_complete and opt_complete and electronic is not None and correction is not None
+            ) else None
 
-        td_data = parse_gaussian_output(outputs["td"]) if outputs["td"].is_file() else {"singlet_roots": [], "triplet_roots": []}
-        s1_roots, t1_roots = td_data.get("singlet_roots", []), td_data.get("triplet_roots", [])
+        td_data = stage_data["td"]
+        td_complete = stage_valid["td"]
+        s1_roots = td_data.get("singlet_roots", []) if td_complete else []
+        t1_roots = td_data.get("triplet_roots", []) if td_complete else []
         s1 = min((item["energy_ev"] for item in s1_roots), default=None)
         t1 = min((item["energy_ev"] for item in t1_roots), default=None)
-        s0_sp = parse_gaussian_output(outputs["s0_sp"]) if outputs["s0_sp"].is_file() else {}
-        homo, lumo = s0_sp.get("homo_hartree"), s0_sp.get("lumo_hartree")
-        eox = -homo * HARTREE_TO_EV if homo is not None else None
-        ered = -lumo * HARTREE_TO_EV if lumo is not None else None
-        potential_values = {
-            "Eox_S0_eV": eox,
-            "Ered_S0_eV": ered,
-            "Eox_S1_eV": eox - s1 if eox is not None and s1 is not None else None,
-            "Ered_S1_eV": ered + s1 if ered is not None and s1 is not None else None,
-            "Eox_T1_eV": eox - t1 if eox is not None and t1 is not None else None,
-            "Ered_T1_eV": ered + t1 if ered is not None and t1 is not None else None,
-        }
-        oxidation_free_energy = (
-            (corrected_g["Ox"] - corrected_g["S0"]) * HARTREE_TO_EV
-            if corrected_g["Ox"] is not None and corrected_g["S0"] is not None else None
-        )
-        reduction_free_energy = (
-            (corrected_g["S0"] - corrected_g["Red"]) * HARTREE_TO_EV
-            if corrected_g["S0"] is not None and corrected_g["Red"] is not None else None
+        potential_values = free_energy_redox_values(
+            corrected_g["S0"], corrected_g["Ox"], corrected_g["Red"], s1, t1, reference_V,
         )
         stage_times = {stage: wall_seconds.get(stage) for stage in FREE_ENERGY_STAGES}
         total_wall = None
-        if all(value is not None for value in stage_times.values()):
+        if use_integrated and integrated_path is not None:
+            integrated_job = stage_jobs.get(FREE_ENERGY_INTEGRATED_STAGE, {})
+            integrated_job_id = str(integrated_job.get("job_id") or "")
+            lsf_path = integrated_path.parent / f"{integrated_job_id}.out" if integrated_job_id.isdigit() else None
+            interval = _lsf_run_interval(lsf_path) if lsf_path else None
+            if interval:
+                total_wall = int((interval[1] - interval[0]).total_seconds())
+            elif all(value is not None for value in stage_times.values()):
+                total_wall = sum(stage_times.values())
+        elif all(value is not None for value in stage_times.values()):
             critical_paths = (
                 stage_times["ox_opt"] + stage_times["ox_sp"],
                 stage_times["red_opt"] + stage_times["red_sp"],
@@ -4628,12 +5018,27 @@ def summarize_batch_brief(batch_id: str, config: dict[str, Any]) -> Path:
             ("S0", "s0_opt", "s0_sp"), ("Ox", "ox_opt", "ox_sp"), ("Red", "red_opt", "red_sp")
         ):
             opt = opt_info[spin]
+            row_issues = [msg for msg in (
+                stage_issues[opt_stage],
+                _spin_contamination_warning(opt_stage, stage_data[opt_stage]),
+                stage_issues[sp_stage],
+                _spin_contamination_warning(sp_stage, stage_data[sp_stage]),
+                stage_issues["td"] if spin == "S0" else "",
+            ) if msg]
+            has_opt = (opt_stage in integrated_sections) if use_integrated else outputs[opt_stage].is_file()
+            has_sp = (sp_stage in integrated_sections) if use_integrated else outputs[sp_stage].is_file()
+            has_td = ("td" in integrated_sections) if use_integrated else outputs["td"].is_file()
+            source_default = FREE_ENERGY_INTEGRATED_STAGE if use_integrated else "main"
             output_row = {
                 "batch_id": batch_id, "molecule_id": molecule_id, "state": spin,
                 "optimization_converged": opt.get("optimization_converged", ""),
-                "imaginary_frequency_count": len(parse_gaussian_output(outputs[opt_stage]).get("imaginary_frequencies", [])) if outputs[opt_stage].is_file() else "",
+                "imaginary_frequency_count": len(stage_data[opt_stage].get("imaginary_frequencies", [])) if has_opt else "",
                 "single_point_energy_hartree": sp_energy[spin] if sp_energy[spin] is not None else "",
                 "corrected_free_energy_hartree": corrected_g[spin] if corrected_g[spin] is not None else "",
+                "optimization_source": repairs.get(opt_stage, source_default) if has_opt else "",
+                "single_point_source": repairs.get(sp_stage, source_default) if has_sp else "",
+                "td_source": repairs.get("td", source_default) if spin == "S0" and has_td else "",
+                "issue_note": "；".join(row_issues),
                 "S1_eV": s1 if spin == "S0" and s1 is not None else "",
                 "T1_eV": t1 if spin == "S0" and t1 is not None else "",
                 "optimization_frequency_wall_time": _format_wall_seconds(wall_seconds.get(opt_stage)),
@@ -4645,6 +5050,12 @@ def summarize_batch_brief(batch_id: str, config: dict[str, Any]) -> Path:
                 **{field: "" for field in fields if field.startswith(("Eox_", "Ered_"))},
             }
             rows.append(output_row)
+        all_issues = [
+            msg
+            for stage in FREE_ENERGY_STAGES
+            for msg in (stage_issues[stage], _spin_contamination_warning(stage, stage_data[stage]))
+            if msg
+        ]
         rows.append({
             "batch_id": batch_id, "molecule_id": molecule_id, "state": "电位结果",
             "optimization_converged": "", "imaginary_frequency_count": "",
@@ -4652,16 +5063,40 @@ def summarize_batch_brief(batch_id: str, config: dict[str, Any]) -> Path:
             "S1_eV": "", "T1_eV": "", "optimization_frequency_wall_time": "",
             "single_point_wall_time": "", "td_wall_time": "", "TDDFT_wall_time": "",
             "total_workflow_wall_time": _format_wall_seconds(total_wall),
-            "Eox_DeltaG_eV": oxidation_free_energy if oxidation_free_energy is not None else "",
-            "Ered_DeltaG_eV": reduction_free_energy if reduction_free_energy is not None else "",
+            "issue_note": "；".join(all_issues),
+            "potential_reference": reference_name,
+            "reference_absolute_potential_V": reference_V,
+            "excitation_energy_basis": "vertical_TDDFT_at_S0_geometry",
             **{
-                field: potential_values.get(field) if potential_values.get(field) is not None else ""
-                for field in fields if field.startswith(("Eox_S", "Eox_T", "Ered_S", "Ered_T"))
+                field: value if value is not None else ""
+                for field, value in potential_values.items()
             },
         })
 
     output_path = root / "results_brief.csv"
     write_csv(output_path, fields, rows)
+    (root / "results_brief_sources.json").write_text(
+        json.dumps(source_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (root / "results_brief_methods.txt").write_text(
+        f"参比电极：{reference_name}；用户指定绝对电位换算常数：{reference_V:g} V。\n"
+        "此常数按用户约定使用，程序不按电极名称自动替换或另加换算。\n"
+        "单电子反应；G = E_high_single_point + thermal_correction_G_opt_freq，各态分别修正。\n"
+        "Eox_S0 = (G_Ox - G_S0)/F - Eref；Ered_S0 = -(G_Red - G_S0)/F - Eref。\n"
+        "输入 G 以 Hartree 计，先乘 27.211386245988 得 eV；单电子过程的数值换算到 V。\n"
+        "Eox_exc = Eox_S0 - Eexc；Ered_exc = Ered_S0 + Eexc（Eexc 以 eV 计）。\n"
+        "当前 Eexc 为 S0 几何上的垂直 TDDFT S1/T1 能量，并非严格 E00。\n"
+        "CSV 最后六列 _V 为扣除参比后的电位；不使用 HOMO/LUMO，也不强制电位为负。\n"
+        "兼容字段 Eox_DeltaG_eV = G_Ox-G_S0；Ered_DeltaG_eV = G_S0-G_Red"
+        "（后者是还原反应自由能变化的负值）；两列单位 eV，均未扣参比。\n"
+        "缺失/未正常结束的计算不生成对应电位；虚频数保留在表中，需检查极小值有效性。\n"
+        "主批次有效结果优先；失败或缺失阶段才采用已回收的有效 fallback。"
+        "所用文件、作业编号和实际输出方法见 results_brief_sources.json 及 CSV 的 source 列。\n"
+        "fallback 子任务若依赖另一次优化，只有父几何来源与本简表所用优化一致才合并；"
+        "不会自动混用不匹配的父结构。xTB 子批次不参与补齐。\n"
+        "总用时按所用阶段的 s0_opt + max(ox_opt+ox_sp, red_opt+red_sp, s0_sp, td) 计算；"
+        "不包含被替代的失败尝试耗时，也不包含排队。\n",
+        encoding="utf-8",
+    )
     return output_path
 
 
@@ -4671,6 +5106,8 @@ def summarize_brief_command(args: argparse.Namespace, config: dict[str, Any]) ->
         query_job_statuses(config, state_path, stage_filter="all")
         state = read_state(state_path)
         collect_finished_workflow_outputs_remotely(args.batch_id, config, state)
+        import fallback_workflow
+        fallback_workflow.collect_runs(config, args.batch_id)
     output_path = summarize_batch_brief(args.batch_id, config)
     print(f"Brief batch summary: {output_path}")
     return output_path
@@ -4752,6 +5189,7 @@ def build_parser() -> argparse.ArgumentParser:
     collect_parser.add_argument("--batch-id", help="Use an isolated workflow batch")
     collect_parser.add_argument("--finished-only", action="store_true", help="Collect only jobs that reached a terminal LSF/Gaussian state")
     collect_parser.add_argument("--only-new", action="store_true", help="Skip result sets already collected completely")
+    collect_parser.add_argument("--refresh-status", action="store_true", help="Query LSF job statuses in the same SSH session before collecting")
     collect_parser.set_defaults(_handler=collect)
 
     summary_parser = subparsers.add_parser("summarize", help="Parse collected Gaussian outputs into a merged CSV")

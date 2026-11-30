@@ -43,25 +43,45 @@ _last_connect = 0.0
 _cooldown_until = 0.0
 _cooldown_reason = ""
 # Shared by GUI and short-lived pipeline subprocesses, across alternate IPs.
+def _shared_state_dir() -> Path:
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+        folder = Path(base) / "dft_pipeline_ssh"
+    else:
+        folder = Path.home() / ".cache" / "dft_pipeline_ssh"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+    except OSError:
+        return Path(tempfile.gettempdir())
+
+
 _user_token = hashlib.sha256((os.environ.get("USERNAME", "") + str(Path.home())).encode()).hexdigest()[:16]
-_cooldown_file = Path(tempfile.gettempdir()) / f"dft_ssh_pause_{_user_token}.json"
-_gate_file = Path(tempfile.gettempdir()) / f"dft_ssh_connect_{_user_token}.lock"
-CONNECTION_PAUSE_SECONDS = 120
+_state_dir = _shared_state_dir()
+_cooldown_file = _state_dir / f"dft_ssh_pause_{_user_token}.json"
+_gate_file = _state_dir / f"dft_ssh_connect_{_user_token}.lock"
+CONNECTION_PAUSE_SECONDS = 30
 CONNECTION_PAUSED_EXIT = 75
 
 
 def _session_key(config):
     remote = _remote(config)
-    return (remote.get("host"), remote.get("port"), remote.get("user"),
-            remote.get("auth_method"), str(remote.get("_password") or ""))
+    port = remote.get("port")
+    normalized_port = str(port).strip() if port not in (None, "") else "22"
+    auth = str(remote.get("auth_method") or "ssh_key").strip().lower()
+    return (str(remote.get("host") or "").strip(), normalized_port,
+            str(remote.get("user") or "").strip(), auth,
+            str(remote.get("_password") or ""),
+            str(remote.get("ssh_key") or "").strip(), str(remote.get("ssh_extra_args") or "").strip())
 
 
 def _check_connection_pause():
     until, reason = _cooldown_until, _cooldown_reason
     try:
-        saved = json.loads(_cooldown_file.read_text(encoding="utf-8"))
-        if float(saved.get("until", 0)) > until:
-            until, reason = float(saved["until"]), str(saved.get("reason", "连接失败"))
+        if _cooldown_file.is_file():
+            saved = json.loads(_cooldown_file.read_text(encoding="utf-8"))
+            if float(saved.get("until", 0)) > until:
+                until, reason = float(saved["until"]), str(saved.get("reason", "连接失败"))
     except (OSError, ValueError, TypeError, KeyError):
         pass
     remaining = int(until - time.time() + 1)
@@ -76,8 +96,19 @@ def _pause_connections(reason):
     global _cooldown_until, _cooldown_reason
     _cooldown_until = time.time() + CONNECTION_PAUSE_SECONDS
     _cooldown_reason = reason
+    payload = json.dumps({"until": _cooldown_until, "reason": reason})
     try:
-        _cooldown_file.write_text(json.dumps({"until": _cooldown_until, "reason": reason}), encoding="utf-8")
+        _cooldown_file.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=_cooldown_file.parent,
+            prefix=".pause_", suffix=".tmp", delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(payload)
+        try:
+            tmp_path.replace(_cooldown_file)
+        finally:
+            tmp_path.unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -184,12 +215,23 @@ def _borrow_client(config):
         raise
     except (EOFError, TimeoutError, ConnectionError) as exc:
         _pause_connections("SSH 会话中断")
-        session["failure"] = "SSH 会话中断；已暂停新连接 120 秒，不自动重连。"
+        session["failure"] = f"SSH 会话中断；已暂停新连接 {CONNECTION_PAUSE_SECONDS} 秒，不自动重连。"
         raise ConnectionPausedError(session["failure"]) from exc
+    except OSError as exc:
+        # Paramiko raises plain OSError("Socket is closed") when the underlying
+        # transport drops mid-SFTP. Distinguish that from normal SFTP FileNotFoundError/PermissionError.
+        message = str(exc).lower()
+        if isinstance(exc, FileNotFoundError) or "no such file" in message:
+            raise
+        if "socket is closed" in message or "broken pipe" in message or "connection" in message or "timed out" in message:
+            _pause_connections("SSH 会话中断")
+            session["failure"] = f"SSH 会话中断；已暂停新连接 {CONNECTION_PAUSE_SECONDS} 秒，不自动重连。"
+            raise ConnectionPausedError(session["failure"]) from exc
+        raise
     except Exception as exc:
         if paramiko is not None and isinstance(exc, paramiko.SSHException):
             _pause_connections("SSH 会话中断")
-            session["failure"] = "SSH 会话中断；已暂停新连接 120 秒，不自动重连。"
+            session["failure"] = f"SSH 会话中断；已暂停新连接 {CONNECTION_PAUSE_SECONDS} 秒，不自动重连。"
             raise ConnectionPausedError(session["failure"]) from exc
         raise
 
@@ -261,7 +303,7 @@ def unprotect_password(protected: str) -> str:
             raise ValueError
         encrypted = base64.b64decode(ciphertext, validate=True)
         return _dpapi_crypt(encrypted, decrypt=True).decode("utf-8")
-    except (ValueError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
         raise ValueError("The saved cluster password could not be decoded on this Windows account.") from exc
 
 
@@ -284,6 +326,12 @@ def _uses_password(config: dict[str, Any]) -> bool:
     return str(_remote(config).get("auth_method") or "ssh_key").lower() == "password"
 
 
+def _uses_shared_client(config):
+    # Scoped batches must reuse authentication for keys as well as passwords.
+    session = getattr(_sessions, "current", None)
+    return _uses_password(config) or (session is not None and session["key"] == _session_key(config))
+
+
 def _ssh_args(config: dict[str, Any], *, scp: bool = False) -> list[str]:
     remote = _remote(config)
     args = ["scp" if scp else "ssh"]
@@ -304,16 +352,37 @@ def _ssh_args(config: dict[str, Any], *, scp: bool = False) -> list[str]:
 def _connect_paramiko(config: dict[str, Any]):
     if paramiko is None:
         raise RuntimeError(
-            "Password authentication requires Paramiko. Install it with "
+            "Shared SSH/SFTP connections require Paramiko. Install it with "
             "'.venv\\Scripts\\python.exe -m pip install -r dft_pipeline\\requirements.txt'."
         )
     remote = _remote(config)
     password = remote.get("_password")
-    if not password:
+    password_login = _uses_password(config)
+    if password_login and not password:
         raise ValueError("Enter the cluster password in Cluster Settings or restore the saved password.")
     host = str(remote.get("host") or "").strip()
-    if "@" in host:
+    if password_login and "@" in host:
         raise ValueError("For password login, enter host and user in their separate fields.")
+    options = {}
+    username = str(remote.get("user") or "").strip()
+    port = remote.get("port")
+    if not password_login:
+        if remote.get("ssh_extra_args"):
+            raise ValueError("共享密钥连接请将 SSH 选项写入 ~/.ssh/config，并清空额外 SSH 参数。")
+        if "@" in host:
+            embedded_user, host = host.rsplit("@", 1)
+            username = username or embedded_user
+        ssh_config_path = Path.home() / ".ssh" / "config"
+        if ssh_config_path.is_file():
+            ssh_config = paramiko.SSHConfig()
+            with ssh_config_path.open(encoding="utf-8") as handle:
+                ssh_config.parse(handle)
+            options = ssh_config.lookup(host)
+        if options.get("proxyjump") and not options.get("proxycommand"):
+            raise ValueError("共享密钥连接需要 ProxyCommand；当前 SSH 配置仅设置了 ProxyJump。")
+        host = options.get("hostname", host)
+        username = username or options.get("user", "")
+        port = port or options.get("port", 22)
     global _last_connect
     with _connection_gate():
         _check_connection_pause()
@@ -325,12 +394,19 @@ def _connect_paramiko(config: dict[str, Any]):
         try:
             client.load_system_host_keys()
             client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            client.connect(
-                hostname=host, port=int(remote.get("port") or 22),
-                username=str(remote.get("user") or "").strip(), password=str(password),
-                timeout=15, banner_timeout=30, auth_timeout=20,
-                look_for_keys=False, allow_agent=False,
-            )
+            connect_options = dict(hostname=host, port=int(port or 22), username=username or None,
+                                   timeout=15, banner_timeout=30, auth_timeout=20,
+                                   look_for_keys=not password_login, allow_agent=not password_login)
+            if password_login:
+                connect_options["password"] = str(password)
+            else:
+                key = str(remote.get("ssh_key") or "").strip()
+                identities = [os.path.expanduser(key)] if key else options.get("identityfile", [])
+                if identities:
+                    connect_options["key_filename"] = identities
+                if options.get("proxycommand"):
+                    connect_options["sock"] = paramiko.ProxyCommand(options["proxycommand"])
+            client.connect(**connect_options)
             transport = client.get_transport()
             if transport is not None:
                 transport.set_keepalive(30)
@@ -347,7 +423,7 @@ def _connect_paramiko(config: dict[str, Any]):
 def run_remote(config: dict[str, Any], command: str, timeout: int = 60) -> CommandResult:
     target = _target(config)
     wrapped = "bash -lc " + shlex.quote(command)
-    if _uses_password(config):
+    if _uses_shared_client(config):
         with _borrow_client(config) as client:
             stdin, stdout, stderr = client.exec_command(wrapped, timeout=timeout)
             channel = stdout.channel
@@ -388,7 +464,7 @@ def run_remote(config: dict[str, Any], command: str, timeout: int = 60) -> Comma
 
 def upload_file(config: dict[str, Any], local_path: Path, remote_path: str) -> CommandResult:
     local_path = Path(local_path).resolve()
-    if _uses_password(config):
+    if _uses_shared_client(config):
         try:
             with _borrow_client(config) as client:
                 sftp = _session_sftp(client)
@@ -406,7 +482,7 @@ def download_file(
 ) -> CommandResult:
     local_path = Path(local_path).resolve()
     local_path.parent.mkdir(parents=True, exist_ok=True)
-    if _uses_password(config):
+    if _uses_shared_client(config):
         try:
             with _borrow_client(config) as client:
                 sftp = _session_sftp(client)
@@ -447,7 +523,9 @@ def _run_local(command: list[str], timeout: int) -> CommandResult:
                 result.returncode and any(fragment in result.stderr.lower() for fragment in (
                     "permission denied (", "connection closed", "connection reset",
                     "connection timed out", "connection refused", "kex_exchange_identification",
-                    "ssh_exchange_identification", "no route to host",
+                    "ssh_exchange_identification", "banner exchange", "host key verification failed",
+                    "no route to host", "network is unreachable", "operation timed out",
+                    "could not resolve hostname",
                 ))
             ):
                 _pause_connections("OpenSSH 连接失败或超时")
@@ -460,12 +538,15 @@ def _run_local(command: list[str], timeout: int) -> CommandResult:
 
 def _run_local_unlocked(command: list[str], timeout: int) -> CommandResult:
     try:
+        env = os.environ.copy()
+        env.pop("DFT_CLUSTER_PASSWORD", None)
         completed = subprocess.run(
             command,
             text=True,
             capture_output=True,
             check=False,
             timeout=timeout,
+            env=env,
         )
         return CommandResult(completed.returncode, completed.stdout, completed.stderr, command)
     except subprocess.TimeoutExpired as exc:

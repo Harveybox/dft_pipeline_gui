@@ -25,6 +25,8 @@ from tkinter import BooleanVar, Canvas, END, Listbox, StringVar, TclError, Text,
 
 import cluster_access
 import pipeline as dft_pipeline
+import xtb_workflow
+import fallback_gui
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -33,6 +35,49 @@ DEFAULT_CONFIG = APP_DIR / "config.json"
 EXAMPLE_CONFIG = APP_DIR / "config.example.json"
 PIPELINE = APP_DIR / "pipeline.py"
 DEFAULT_CSV = APP_DIR / "molecules.csv"
+
+
+def valid_batch_id(value):
+    try:
+        dft_pipeline.batch_directory({"_work_root": Path(".")}, value)
+        return bool(value)
+    except dft_pipeline.PipelineError:
+        return False
+
+
+def batch_state_files(root):
+    """List ordinary batches and their explicit xTB branches, without traversing results."""
+    for path in root.glob("*/.pipeline_state.json"):
+        yield path
+        yield from _xtb_state_files(path.parent)
+
+
+def _xtb_state_files(folder):
+    for path in folder.glob("xtb_*/.pipeline_state.json"):
+        yield path
+        yield from _xtb_state_files(path.parent)
+
+
+def batch_result_location(parts):
+    """Return (nested batch ID, molecule ID) for batch-relative artifacts."""
+    batch_parts = [parts[1]]
+    index = 2
+    while index < len(parts)-2 and parts[index].startswith("xtb_"):
+        batch_parts.append(parts[index])
+        index += 1
+    if index + 3 < len(parts) and parts[index] == "fallback" and parts[index+1].startswith("run_"):
+        batch_parts.extend(parts[index:index+2])
+        index += 2
+    if parts[index] == "collected":
+        index += 1
+    return "/".join(batch_parts), parts[index]
+
+
+def is_xtb_result(relative):
+    parts = PurePosixPath(relative).parts
+    return len(parts) >= 4 and parts[0] == "batches" and any(
+        part.startswith("xtb_") for part in parts[2:-1]
+    )
 
 
 def deep_merge(base: dict, updates: dict) -> dict:
@@ -121,6 +166,8 @@ def result_scan_command(remote_root: str, batch_ids: list[str], extensions: list
     valid_extensions = {".out", ".err", ".chk", ".fchk"}
     if not batch_ids:
         raise ValueError("请选择一个或多个批次。")
+    if any(not batch or batch in {".", ".."} or "/" in batch or "\\" in batch for batch in batch_ids):
+        raise ValueError("结果浏览仅扫描常规批次，不扫描 xTB 子批次。")
     if not extensions or any(extension not in valid_extensions for extension in extensions):
         raise ValueError("请至少选择一种支持的结果文件类型。")
     root = remote_root.rstrip("/")
@@ -128,6 +175,7 @@ def result_scan_command(remote_root: str, batch_ids: list[str], extensions: list
     expression = " -o ".join(f"-iname {shlex.quote('*' + extension)}" for extension in extensions)
     return (
         "find " + " ".join(shlex.quote(folder) for folder in folders)
+        + " -mindepth 1 -type d -name 'xtb_*' -prune -o"
         + f" -type f \\( {expression} \\) -printf '%p\\t%s\\t%T@\\n' 2>/dev/null"
     )
 
@@ -243,15 +291,8 @@ def associated_remote_lsf_entries(
             continue
         parts = relative.parts
         if len(parts) >= 4 and parts[0] == "batches":
-            batch_id = parts[1]
-            if parts[2] == "collected":
-                molecule_id = parts[3]
-                # Gaussian artifacts are recovered under /collected, while
-                # LSF job-ID logs stay beside the submitted inputs.
-                remote_folder = PurePosixPath("batches", batch_id, molecule_id)
-            else:
-                molecule_id = parts[2]
-                remote_folder = PurePosixPath(*parts[:3])
+            batch_id, molecule_id = batch_result_location(parts)
+            remote_folder = PurePosixPath("batches", batch_id, molecule_id)
             state_path = root / "batches" / batch_id / ".pipeline_state.json"
         elif len(parts) >= 2:
             molecule_id = parts[0]
@@ -303,8 +344,7 @@ def associated_local_lsf_paths(gaussian_paths: list[Path], work_root: Path) -> l
             continue
         parts = relative.parts
         if len(parts) >= 4 and parts[0] == "batches":
-            batch_id = parts[1]
-            molecule_id = parts[3] if parts[2] == "collected" else parts[2]
+            batch_id, molecule_id = batch_result_location(parts)
             state_path = root / "batches" / batch_id / ".pipeline_state.json"
         elif len(parts) >= 2:
             molecule_id = parts[0]
@@ -323,7 +363,7 @@ def associated_local_lsf_paths(gaussian_paths: list[Path], work_root: Path) -> l
             # user selected an artifact from a separate collected directory.
             folders = [path.parent]
             if len(parts) >= 4 and parts[0] == "batches":
-                folders.append(root / "batches" / parts[1] / molecule_id)
+                folders.append(root / "batches" / batch_id / molecule_id)
             for folder in folders:
                 candidate = folder / f"{job_id}.out"
                 if candidate.is_file():
@@ -372,7 +412,8 @@ def molecule_folder_for_result(path: Path, work_root: Path) -> Path:
         if index + 1 < len(parts):
             return work_root.joinpath(*parts[:index], parts[index + 1])
     if len(parts) >= 3 and parts[0] == "batches":
-        return work_root / "batches" / parts[1] / parts[2]
+        batch_id, molecule_id = batch_result_location(parts)
+        return work_root / "batches" / batch_id / molecule_id
     if len(parts) >= 3 and parts[0] == "benchmarks":
         return path.parent
     if len(parts) >= 2 and parts[0] == "custom_jobs":
@@ -391,9 +432,8 @@ def molecule_folder_for_remote_result(relative_path: str, work_root: Path) -> Pa
         if index + 1 < len(parts):
             return root.joinpath(*parts[:index], parts[index + 1])
     if parts[0] == "batches" and len(parts) >= 3:
-        if parts[2] == "collected" and len(parts) >= 4:
-            return root / "batches" / parts[1] / parts[3]
-        return root / "batches" / parts[1] / parts[2]
+        batch_id, molecule_id = batch_result_location(parts)
+        return root / "batches" / batch_id / molecule_id
     if parts[0] in {"custom_jobs", "benchmarks", "redox_experiments"} and len(parts) >= 2:
         return root.joinpath(*parts[:-1])
     return root / parts[0] if len(parts) >= 2 else root
@@ -496,19 +536,21 @@ def gaussian_summary_rows(paths: list[Path], work_root: Path | None = None) -> l
         stage_name = path.stem.lower()
         if stage_name in dft_pipeline.FREE_ENERGY_STAGES:
             stage_data = dft_pipeline.parse_gaussian_output(path)
+            stage_ok = dft_pipeline._stage_terminations_sufficient(stage_name, stage_data)
             row[f"{stage_name}_elapsed_seconds"] = info.get("total_elapsed_seconds", "")
             if stage_name.endswith("_opt"):
                 converged = "Yes" if info.get("optimization_converged") == "Yes" else info.get("optimization_converged", "")
                 row[f"{stage_name}_optimization_converged"] = converged
-                row[f"{stage_name}_gibbs_correction_hartree"] = stage_data.get("thermal_gibbs_correction_hartree") or ""
-            if stage_name.endswith("_sp"):
+                if stage_ok and converged == "Yes":
+                    row[f"{stage_name}_gibbs_correction_hartree"] = stage_data.get("thermal_gibbs_correction_hartree") or ""
+            if stage_name.endswith("_sp") and stage_ok:
                 energies = stage_data.get("scf_energies") or []
                 row[f"{stage_name}_electronic_energy_hartree"] = energies[-1]["energy_hartree"] if energies else ""
-            if stage_name == "s0_sp":
+            if stage_name == "s0_sp" and stage_ok:
                 row["HOMO_eV"] = info.get("HOMO_eV", row.get("HOMO_eV", ""))
                 row["LUMO_eV"] = info.get("LUMO_eV", row.get("LUMO_eV", ""))
                 row["HOMO_LUMO_gap_eV"] = info.get("HOMO_LUMO_gap_eV", row.get("HOMO_LUMO_gap_eV", ""))
-            if stage_name == "td":
+            if stage_name == "td" and stage_ok:
                 roots_value = info.get("triplet_energies_ev", [])
                 for index, value in enumerate(roots_value[:6], start=1):
                     row[f"triplet_{index}_eV"] = value
@@ -952,6 +994,12 @@ class DFTGui:
         self.scratch_var = StringVar()
         self.gaussview_var = StringVar()
         self.opt_method_var = StringVar()
+        self.xtb_executable_var = StringVar(value=str(xtb_workflow.DEFAULT_EXECUTABLE))
+        self.xtb_threads_var = StringVar(value="4")
+        self.xtb_solvent_var = StringVar(value="acetonitrile")
+        self.xtb_cancel_event = threading.Event()
+        self.xtb_progress_window = None
+        self.xtb_running = False
         self.opt_basis_var = StringVar()
         self.opt_force_constants_var = StringVar()
         self.redox_no_calcfc_var = BooleanVar(value=False)
@@ -991,6 +1039,8 @@ class DFTGui:
         self.td_iop_9_40_var = StringVar(value="4")
         self.ids_var = StringVar()
         self.result_type_var = StringVar(value=RESULT_FILTER_ALL)
+        self.redox_reference_name_var = StringVar()
+        self.redox_reference_V_var = StringVar()
         self.result_scan_type_vars = {extension: BooleanVar(value=extension == ".out") for extension in RESULT_EXTENSIONS}
         self.summary_offline_var = BooleanVar(value=False)
         self.batch_id_var = StringVar()
@@ -1019,18 +1069,21 @@ class DFTGui:
         self.cluster_tab = ScrollableTab(self.notebook, background=self.COLORS["page"])
         self.jobs_tab = ttk.Frame(self.notebook, padding=12)
         self.results_tab = ttk.Frame(self.notebook, padding=12)
+        self.fallback_tab = ttk.Frame(self.notebook, padding=10)
         self.multiwfn_tab = ttk.Frame(self.notebook, padding=12)
         self.notebook.add(self.prepare_tab, text="分子与计算")
         self.notebook.add(self.method_tab, text="计算与资源设置")
         self.notebook.add(self.cluster_tab, text="集群连接")
         self.notebook.add(self.jobs_tab, text="作业管理")
         self.notebook.add(self.results_tab, text="结果浏览")
+        self.notebook.add(self.fallback_tab, text="任务重算")
         self.notebook.add(self.multiwfn_tab, text="Multiwfn 分析")
         self._build_prepare_tab()
         self._build_method_tab()
         self._build_cluster_tab()
         self._build_jobs_tab()
         self._build_results_tab()
+        self.fallback_page = fallback_gui.FallbackPage(self, self.fallback_tab)
         self._build_multiwfn_tab()
         for tab in (self.prepare_tab, self.method_tab, self.cluster_tab):
             tab.capture_wraplengths()
@@ -1149,6 +1202,109 @@ class DFTGui:
             text="\u4f18\u5148\u4f7f\u7528\u6240\u9009 LSF\uff1b\u5426\u5219\u81ea\u52a8\u67e5\u627e\u540c\u540d .lsf\uff0c\u5747\u672a\u63d0\u4f9b\u65f6\u4f7f\u7528\u96c6\u7fa4 LSF \u6a21\u677f\uff0c\u53ea\u66ff\u6362\u4f5c\u4e1a\u540d\u4e0e\u8f93\u5165\u6587\u4ef6\u540d\u3002GJF \u548c\u6240\u9009\u8f85\u52a9\u6587\u4ef6\u539f\u6837\u4e0a\u4f20\u3002",
             wraplength=720,
         ).pack(side="left", fill="x", expand=True)
+
+        xtb = ttk.LabelFrame(frame, text="本地 xTB 预优化与批次提交", padding=10)
+        xtb.grid(row=10, column=0, columnspan=3, sticky="ew", pady=(18, 4))
+        xtb.columnconfigure(1, weight=1)
+        ttk.Label(xtb, text="xTB 程序").grid(row=0, column=0, sticky="w", padx=5, pady=4)
+        ttk.Entry(xtb, textvariable=self.xtb_executable_var).grid(row=0, column=1, columnspan=3, sticky="ew", padx=5)
+        ttk.Label(xtb, text="本地线程数").grid(row=1, column=0, sticky="w", padx=5, pady=4)
+        ttk.Entry(xtb, textvariable=self.xtb_threads_var, width=8).grid(row=1, column=1, sticky="w", padx=5)
+        ttk.Label(xtb, text="ALPB 溶剂").grid(row=1, column=2, padx=5)
+        ttk.Entry(xtb, textvariable=self.xtb_solvent_var, width=18).grid(row=1, column=3, sticky="w", padx=5)
+        ttk.Label(
+            xtb, text="GFN2-xTB / tight。使用上方批次和分子 ID。始终创建批次内的 xTB 子目录；结果浏览仅使用常规批次，xTB 结果供手工检查。氧还态路线优先复用本地已完成的 S0 几何。",
+            wraplength=920, justify="left",
+        ).grid(row=2, column=0, columnspan=4, sticky="w", padx=5, pady=6)
+        self.xtb_s0_button = ttk.Button(
+            xtb, text="xTB 预优化 S0 并提交条件工作流", command=lambda: self.start_xtb_batch("neutral"),
+        )
+        self.xtb_s0_button.grid(row=3, column=0, columnspan=2, sticky="w", padx=5, pady=5)
+        self.xtb_redox_button = ttk.Button(
+            xtb, text="用已完成 S0 预优化氧还态并提交优化＋依赖单点", command=lambda: self.start_xtb_batch("redox"),
+        )
+        self.xtb_redox_button.grid(row=3, column=2, columnspan=2, sticky="w", padx=5, pady=5)
+        ttk.Button(xtb, text="显示 xTB 进度", command=self.show_xtb_progress).grid(row=4, column=0, sticky="w", padx=5)
+
+    def show_xtb_progress(self) -> None:
+        window = self.xtb_progress_window
+        if window is not None and window.winfo_exists():
+            window.deiconify()
+            window.lift()
+            return
+        window = self.xtb_progress_window = Toplevel(self.root)
+        window.title("本地 xTB / 集群提交进度")
+        window.geometry("900x540")
+        self.xtb_progress_status = StringVar(value="尚未启动 xTB 批次操作。")
+        ttk.Label(window, textvariable=self.xtb_progress_status, wraplength=850).pack(fill="x", padx=12, pady=8)
+        self.xtb_progressbar = ttk.Progressbar(window, mode="indeterminate")
+        self.xtb_progressbar.pack(fill="x", padx=12, pady=4)
+        self.xtb_progress_text = Text(window, wrap="word", height=20, state="disabled")
+        self.xtb_progress_text.pack(fill="both", expand=True, padx=12, pady=8)
+        ttk.Button(window, text="停止后续操作", command=self.xtb_cancel_event.set).pack(pady=6)
+        window.protocol("WM_DELETE_WINDOW", window.withdraw)
+
+    def _append_xtb_progress(self, line: str) -> None:
+        self.show_xtb_progress_if_missing()
+        self.xtb_progress_status.set(line)
+        text = self.xtb_progress_text
+        text.configure(state="normal")
+        text.insert(END, line + "\n")
+        if int(text.index("end-1c").split(".")[0]) > 700:
+            text.delete("1.0", "200.0")
+        text.see(END)
+        text.configure(state="disabled")
+
+    def show_xtb_progress_if_missing(self) -> None:
+        if self.xtb_progress_window is None or not self.xtb_progress_window.winfo_exists():
+            self.show_xtb_progress()
+
+    def start_xtb_batch(self, mode: str) -> None:
+        if self.busy:
+            messagebox.showinfo("xTB 批次", "请等待当前操作完成。")
+            return
+        config = self._config_for_action(require_auth=True)
+        if config is None:
+            return
+        batch_id = self._batch_id(create=False)
+        if batch_id is None:
+            return
+        if not (self._work_root() / "batches" / batch_id / ".pipeline_state.json").is_file():
+            messagebox.showerror("xTB 批次", "请先生成输入文件并选择批次。")
+            return
+        try:
+            threads = int(self.xtb_threads_var.get())
+            if not 1 <= threads <= (os.cpu_count() or 1):
+                raise ValueError()
+        except ValueError:
+            messagebox.showerror("xTB 设置", "线程数必须为正整数且不超过本机逻辑处理器数。")
+            return
+        executable = Path(self.xtb_executable_var.get().strip()).expanduser()
+        solvent = self.xtb_solvent_var.get().strip()
+        if not executable.is_file() or not solvent:
+            messagebox.showerror("xTB 设置", "请检查 xTB 程序路径和 ALPB 溶剂名称。")
+            return
+        ids = self.ids_var.get().replace(",", " ").split()
+        self.show_xtb_progress()
+        self.xtb_cancel_event.clear()
+        self.xtb_running = True
+        self.xtb_progressbar.start(12)
+        config = dict(config, _work_root=self._work_root())
+
+        def worker():
+            try:
+                return xtb_workflow.run_batch(
+                    config, batch_id, ids, mode,
+                    lambda line: self.messages.put(("xtb_progress", line)), self.xtb_cancel_event,
+                    executable=executable, threads=threads, solvent=solvent,
+                )
+            except Exception:
+                if self.xtb_cancel_event.is_set():
+                    return 130, "操作已停止；已经提交的集群任务继续运行。"
+                raise
+
+        self._start_task("xTB 批次：" + ("S0 条件工作流" if mode == "neutral" else "氧还态优化与单点"), worker,
+                         lambda code, output: (self._refresh_batch_ids(), self.refresh_job_batches(), self._refresh_results()))
 
     def _build_method_tab(self) -> None:
         frame = self.method_tab.content
@@ -1424,6 +1580,14 @@ class DFTGui:
         self.results_remote_scan_button.pack(side="left", padx=(0, 8))
         self.results_brief_button = ttk.Button(scan_options, text="生成批次简表 CSV", command=self.generate_batch_brief)
         self.results_brief_button.grid(row=1, column=2, sticky="nw", pady=(5, 0))
+        reference = ttk.LabelFrame(frame, text="简表电位参比（仅影响结果换算，无需重算 Gaussian）", padding=6)
+        reference.pack(fill="x", pady=(0, 7))
+        ttk.Label(reference, text="参比电极").grid(row=0, column=0, padx=5)
+        ttk.Entry(reference, textvariable=self.redox_reference_name_var, width=18).grid(row=0, column=1, padx=5)
+        ttk.Label(reference, text="绝对电位换算常数（V）").grid(row=0, column=2, padx=5)
+        ttk.Entry(reference, textvariable=self.redox_reference_V_var, width=10).grid(row=0, column=3, padx=5)
+        ttk.Label(reference, text="最后六列为相对该参比的 S0/S1/T1 电位；激发态采用垂直激发能近似。",
+                  wraplength=560).grid(row=1, column=0, columnspan=4, sticky="w", padx=5, pady=(4,0))
         ttk.Label(toolbar, text="文件类型").pack(side="left", padx=(4, 5))
         self.results_type_combo = ttk.Combobox(
             toolbar,
@@ -2214,6 +2378,9 @@ class DFTGui:
         resources = self.config.get("resources", {})
         cluster = self.config.get("cluster", {})
         remote = self.config.get("remote", {})
+        reference_name, reference_V = dft_pipeline.redox_reference(self.config)
+        self.redox_reference_name_var.set(reference_name)
+        self.redox_reference_V_var.set(str(reference_V))
         work_root = Path(self.config.get("work_root", "runs"))
         if not work_root.is_absolute():
             work_root = (self.config_path.parent / work_root).resolve()
@@ -2302,6 +2469,9 @@ class DFTGui:
         self.prepare_output_var.set(
             f"当前输入目标目录：{self._work_root()}；批次 ID 可在此页或‘批次工作流’页设置。"
         )
+        if hasattr(self, "fallback_page"):
+            self.fallback_page.load_settings(self.config)
+            self.fallback_page.refresh_batches()
 
     def _on_td_spin_mode_selected(self, _event=None) -> None:
         selected = self.td_spin_combo.get()
@@ -2313,6 +2483,15 @@ class DFTGui:
 
     def _collect_config(self) -> dict:
         config = copy.deepcopy(self.config)
+        config["redox_potentials"] = {
+            "reference_electrode": self.redox_reference_name_var.get().strip(),
+            "reference_absolute_potential_V": self.redox_reference_V_var.get().strip(),
+        }
+        try:
+            name, offset = dft_pipeline.redox_reference(config)
+        except dft_pipeline.PipelineError as exc:
+            raise ValueError(str(exc)) from exc
+        config["redox_potentials"] = {"reference_electrode": name, "reference_absolute_potential_V": offset}
         work_root = Path(self.work_root_var.get().strip() or "runs").expanduser()
         if not work_root.is_absolute():
             work_root = self.config_path.parent / work_root
@@ -2480,7 +2659,7 @@ class DFTGui:
         self.config_path = Path(path).resolve()
         self.config = self._load_config(self.config_path)
         self._load_vars()
-        self.status_var.set('已载入配置：')
+        self.status_var.set(f'已载入配置：{self.config_path}')
 
     def _effective_config(self, require_auth: bool = False) -> dict:
         config = self._collect_config()
@@ -2593,6 +2772,13 @@ class DFTGui:
         try:
             while True:
                 message = self.messages.get_nowait()
+                if message[0] == "xtb_progress":
+                    self._append_xtb_progress(message[1])
+                    continue
+                if message[0] == "fallback_progress":
+                    self.fallback_page.status.set(message[1])
+                    self._append_log(message[1] + "\n")
+                    continue
                 if message[0] == "results_download_progress":
                     self._update_results_download_progress(*message[1:])
                     continue
@@ -2604,6 +2790,12 @@ class DFTGui:
                         self._append_log(log_line + "\n")
                     continue
                 kind, label, result, error, callback = message
+                if label.startswith("xTB 批次："):
+                    self.xtb_running = False
+                    self.xtb_progressbar.stop()
+                    self._append_xtb_progress(
+                        "失败：" + str(error) if error else (result[1] if result else "操作结束")
+                    )
                 was_batch_monitoring = self.batch_monitoring
                 self.busy = False
                 self.batch_monitoring = False
@@ -2677,7 +2869,10 @@ class DFTGui:
             self._after_id = None
 
     def _set_buttons_state(self, state: str) -> None:
+        if hasattr(self, "fallback_page"):
+            self.fallback_page.set_busy(state == "disabled")
         buttons = (
+            "xtb_s0_button", "xtb_redox_button",
             "prepare_button", "prepare_preview_button", "submit_button", "integrated_submit_button", "collect_button", "test_button",
             "custom_submit_button", "batch_start_button", "batch_refresh_button", "batch_summary_button", "batch_delete_button",
             "job_batch_refresh_button",
@@ -2723,7 +2918,7 @@ class DFTGui:
         if not value:
             messagebox.showerror('批次工作流', '请输入要继续的批次 ID。')
             return None
-        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?", value):
+        if not valid_batch_id(value):
             messagebox.showerror(
                 '批次工作流', '批次 ID 只能包含字母、数字、点、下划线和连字符。'
             )
@@ -2773,7 +2968,7 @@ class DFTGui:
         self._start_task(
             "提交一体化 Gaussian 作业",
             lambda: self._run_pipeline(config, "submit-integrated", *args),
-            lambda code, output: (self._append_log(output + "\n"), self.refresh_jobs()) if code == 0 else None,
+            lambda code, output: (self._append_log(output + "\n"), self._refresh_selected_batch_state()) if code == 0 else None,
         )
 
     def resume_batch_workflow(self) -> None:
@@ -2785,7 +2980,7 @@ class DFTGui:
             return
         batch_root = self._work_root() / "batches" / batch_id
         if not (batch_root / ".pipeline_state.json").is_file():
-            messagebox.showerror('批次工作流', '找不到批次的本地状态：')
+            messagebox.showerror('批次工作流', f'找不到批次的本地状态：{batch_root / ".pipeline_state.json"}')
             return
         snapshot = batch_root / "batch_config.json"
         saved_selection: list[str] = []
@@ -2855,193 +3050,6 @@ class DFTGui:
             self._refresh_batch_ids()
 
         self._start_task("准备并提交三态自由能 LSF 工作流", submit_worker, submitted)
-        return
-
-        """Legacy monitor implementation retained for old batch recovery."""
-        self.batch_stop_event.clear()
-        self.batch_monitoring = True
-        batch_root = Path(config["work_root"]) / "batches" / batch_id
-        self.batch_status_var.set(f"批次 {batch_id} 正在启动自由能路线。")
-
-        def worker():
-            transcript: list[str] = []
-            batch_root.mkdir(parents=True, exist_ok=True)
-            if submit_first:
-                snapshot = copy.deepcopy(config)
-                snapshot.get("remote", {}).pop("_password", None)
-                snapshot.get("remote", {}).pop("password", None)
-                snapshot.pop("_work_root", None)
-                snapshot["batch_input_csv"] = str(csv_path.resolve()) if csv_path else ""
-                snapshot["batch_selected_ids"] = ids
-                write_json(batch_root / "batch_config.json", snapshot)
-
-            def record(output: str) -> None:
-                transcript.append(output)
-                if len(transcript) > 60:
-                    del transcript[:-60]
-                with (batch_root / "workflow.log").open("a", encoding="utf-8") as handle:
-                    handle.write(f"\n[{datetime.now().isoformat(timespec='seconds')}] {output}\n")
-
-            def run_step(command: str, *args: str) -> tuple[int, str]:
-                code, output = self._run_pipeline(config, command, *args)
-                if command != "status" or code:
-                    record(f"\n$ {command} {' '.join(args)}\n{output}")
-                return code, output
-
-            batch_args = ["--batch-id", batch_id]
-            if submit_first:
-                if csv_path is None:
-                    return 2, "未指定分子 CSV。\n"
-                self.messages.put(("batch_progress", batch_id, [], "正在生成 3D 结构和自由能路线输入。", "准备输入"))
-                prepare_args = ["--csv", str(csv_path), *batch_args]
-                if ids:
-                    prepare_args.extend(["--ids", *ids])
-                code, output = run_step("prepare", *prepare_args)
-                if code:
-                    return code, "".join(transcript)
-                try:
-                    prepared_state = load_json(batch_root / ".pipeline_state.json")
-                except (OSError, json.JSONDecodeError):
-                    prepared_state = {}
-                selected_ids = ids or sorted(prepared_state.get("molecules", {}))
-            else:
-                try:
-                    saved = load_json(batch_root / ".pipeline_state.json")
-                except (OSError, json.JSONDecodeError):
-                    saved = {}
-                selected_ids = ids or sorted(saved.get("molecules", {}))
-                csv_value = str(config.get("batch_input_csv") or "").strip()
-                saved_csv = Path(csv_value) if csv_value else None
-                if saved_csv and saved_csv.is_file():
-                    prepare_args = ["--csv", str(saved_csv), *batch_args]
-                    if ids:
-                        prepare_args.extend(["--ids", *ids])
-                    code, output = run_step("prepare", *prepare_args)
-                    if code:
-                        return code, "".join(transcript)
-                missing = [molecule for molecule in selected_ids if any(
-                    not (batch_root / molecule / f"{stage}.gjf").is_file()
-                    or not (batch_root / molecule / f"{stage}.lsf").is_file()
-                    for stage in dft_pipeline.FREE_ENERGY_STAGES
-                )]
-                if missing:
-                    return 2, "缺少自由能路线输入文件：" + ", ".join(missing)
-            if not selected_ids:
-                return 2, "批次中没有已准备的分子。\n"
-
-            def submit_missing(stage: str, molecules: list[str]) -> tuple[int, str]:
-                if not molecules:
-                    return 0, ""
-                args = ["--stage", stage, *batch_args, "--ids", *molecules]
-                return run_step("submit", *args)
-
-            for stage in ("s0_opt", "ox_opt", "red_opt"):
-                try:
-                    saved = load_json(batch_root / ".pipeline_state.json")
-                except (OSError, json.JSONDecodeError):
-                    saved = {}
-                missing_jobs = [molecule for molecule in selected_ids
-                                if not saved.get("jobs", {}).get(molecule, {}).get(stage, {}).get("job_id")]
-                code, output = submit_missing(stage, missing_jobs)
-                if code:
-                    return code, "".join(transcript) + output
-
-            dependencies = {"s0_sp": "s0_opt", "ox_sp": "ox_opt", "red_sp": "red_opt", "td": "s0_sp"}
-            terminal = {"DONE", "EXIT", "ZOMBI", "STATUS_UNKNOWN"}
-            previous: dict[tuple[str, str], str] = {}
-            started = time.monotonic()
-            timeout_seconds = timeout_hours * 3600 if timeout_hours else 0
-            expected = {(molecule, stage) for molecule in selected_ids for stage in dft_pipeline.FREE_ENERGY_STAGES}
-            while True:
-                if self.batch_stop_event.is_set():
-                    return 130, "本地监测已停止，集群作业仍继续运行。\n"
-                if timeout_seconds and time.monotonic() - started >= timeout_seconds:
-                    return 124, "批次监测超时，可稍后继续。\n"
-                code, output = run_step("status", *batch_args, "--stage", "all", "--json")
-                if code:
-                    return code, "".join(transcript) + "状态查询失败，已停止监测；不会自动重连。\n"
-                status_line = next((line.strip() for line in output.splitlines() if line.lstrip().startswith("[")), output.strip())
-                try:
-                    rows = json.loads(status_line)
-                except json.JSONDecodeError as exc:
-                    return 2, "无法解析批次状态：" + str(exc)
-                statuses = {(row["molecule_id"], row["stage"]): row["status"] for row in rows}
-                changed = [f"{molecule}/{stage}: {previous.get((molecule, stage), '新建')} → {value}"
-                           for (molecule, stage), value in statuses.items()
-                           if previous.get((molecule, stage)) != value]
-                previous = statuses
-                elapsed = int(time.monotonic() - started)
-                status_text = "；".join(
-                    f"{label} {sum(value == label for value in statuses.values())}"
-                    for label in sorted(set(statuses.values()))
-                ) + f"；监测 {elapsed // 60} 分钟"
-                self.messages.put(("batch_progress", batch_id, rows, status_text, "；".join(changed)))
-                if changed:
-                    record("; ".join(changed))
-
-                code, output = run_step("collect", "--stage", "all", *batch_args, "--finished-only", "--only-new")
-                if code:
-                    return code, "".join(transcript) + output
-                try:
-                    saved = load_json(batch_root / ".pipeline_state.json")
-                except (OSError, json.JSONDecodeError):
-                    saved = {}
-                for stage, parent_stage in dependencies.items():
-                    ready = [molecule for molecule in selected_ids
-                             if statuses.get((molecule, parent_stage)) == "DONE"
-                             and not saved.get("jobs", {}).get(molecule, {}).get(stage, {}).get("job_id")]
-                    code, output = submit_missing(stage, ready)
-                    if code:
-                        return code, "".join(transcript) + output
-                    if ready:
-                        try:
-                            saved = load_json(batch_root / ".pipeline_state.json")
-                        except (OSError, json.JSONDecodeError):
-                            saved = {}
-
-                code, output = run_step("summarize", *batch_args)
-                if code:
-                    return code, "".join(transcript) + output
-                submitted = {(molecule, stage) for molecule in selected_ids
-                             for stage, info in saved.get("jobs", {}).get(molecule, {}).items() if info.get("job_id")}
-                all_terminal = expected.issubset(submitted) and all(statuses.get(key) in terminal for key in expected)
-                failed = {"EXIT", "ZOMBI", "STATUS_UNKNOWN"}
-                def blocked_by_failed_ancestor(molecule: str, stage: str) -> bool:
-                    while stage in dependencies:
-                        stage = dependencies[stage]
-                        if statuses.get((molecule, stage)) in failed:
-                            return True
-                    return False
-
-                resolved_despite_failures = all(
-                    (key in statuses and statuses[key] in terminal)
-                    or (key not in statuses and blocked_by_failed_ancestor(*key))
-                    for key in expected
-                ) and all(value in terminal for value in statuses.values())
-                if all_terminal or resolved_despite_failures:
-                    failures = sum(statuses.get(key) != "DONE" for key in expected if key in statuses)
-                    record(f"自由能路线监测结束；失败或状态未知作业 {failures} 个。")
-                    return 0, "".join(transcript) + f"\n自由能路线已到达可判定状态；失败或状态未知作业 {failures} 个。\n"
-                for _ in range(poll_seconds):
-                    if self.batch_stop_event.wait(1):
-                        return 130, "本地监测已停止，集群作业仍继续运行。\n"
-
-        def finished(code: int, output: str):
-            if code == 0:
-                self.batch_status_var.set(f"批次 {batch_id} 的自由能路线已完成或停止在失败阶段；请检查汇总状态。")
-            elif code == 130:
-                self.batch_status_var.set(f"批次 {batch_id} 已停止本地监测，集群作业仍在运行。")
-            elif code == 124:
-                self.batch_status_var.set(f"批次 {batch_id} 监测超时，可继续批次。")
-            else:
-                self.batch_status_var.set(f"批次 {batch_id} 监测失败（退出码 {code}），可检查日志后继续。")
-            self._refresh_batch_summary(batch_id)
-            self._refresh_results()
-            self._refresh_batch_ids()
-            self.refresh_jobs()
-
-        label = "启动并监测三态自由能路线" if submit_first else "继续自由能路线监测与提交"
-        self._start_task(label, worker, finished)
 
     def _launch_batch_monitor(
         self, config: dict, batch_id: str, csv_path: Path | None, ids: list[str],
@@ -3222,11 +3230,13 @@ class DFTGui:
 
     def _refresh_batch_ids(self) -> None:
         root = self._work_root() / "batches"
-        values = sorted((path.parent.name for path in root.glob("*/.pipeline_state.json")), reverse=True)
+        values = sorted((path.parent.relative_to(root).as_posix() for path in batch_state_files(root)), reverse=True)
         combo = getattr(self, "job_batch_combo", None)
         if combo is not None:
             combo.configure(values=values)
         self._refresh_result_batch_options()
+        if hasattr(self, "fallback_page"):
+            self.fallback_page.refresh_batches()
 
     def _refresh_result_batch_options(self) -> None:
         listing = getattr(self, "results_batch_listbox", None)
@@ -3250,8 +3260,8 @@ class DFTGui:
         for item in tree.get_children():
             tree.delete(item)
         batch_root = self._work_root() / "batches"
-        for state_path in sorted(batch_root.glob("*/.pipeline_state.json"), reverse=True):
-            batch_id = state_path.parent.name
+        for state_path in sorted(batch_state_files(batch_root), reverse=True):
+            batch_id = state_path.parent.relative_to(batch_root).as_posix()
             try:
                 state = load_json(state_path)
             except (OSError, json.JSONDecodeError):
@@ -3298,6 +3308,7 @@ class DFTGui:
             self.batch_id_var.set(selected_batch)
         elif not batch_ids and self.batch_id_var.get().strip():
             batch_ids = {self.batch_id_var.get().strip()}
+        clear_first = True
         for batch_id in sorted(batch_ids):
             state_path = self._work_root() / "batches" / batch_id / ".pipeline_state.json"
             try:
@@ -3319,7 +3330,8 @@ class DFTGui:
                         "status": job.get("last_status", "UNKNOWN"),
                         "last_status_at": job.get("last_status_at", ""),
                     })
-            self._populate_batch_jobs(rows, batch_id=batch_id)
+            self._populate_batch_jobs(rows, batch_id=batch_id, clear=clear_first)
+            clear_first = False
             self.batch_status_var.set(self._batch_status_text(batch_id, state))
 
     def refresh_selected_job_batches(self) -> None:
@@ -3372,7 +3384,7 @@ class DFTGui:
             self.batch_status_var.set("选择或输入批次 ID 后，可查看已记录的本地作业状态。")
             self._show_selected_job_batch()
             return
-        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?", batch_id):
+        if not valid_batch_id(batch_id):
             self.batch_status_var.set("批次 ID 只能包含字母、数字、点、下划线和连字符。")
             self._show_selected_job_batch()
             return
@@ -3428,17 +3440,20 @@ class DFTGui:
         self.batch_stop_event.set()
         self.batch_status_var.set("正在停止监测；当前集群作业会继续运行。")
 
-    def _populate_batch_jobs(self, rows: list[dict], *, batch_id: str = "") -> None:
+    def _populate_batch_jobs(self, rows: list[dict], *, batch_id: str = "", clear: bool = True) -> None:
         tree = getattr(self, "jobs_tree", None)
         if tree is None:
             return
-        for item in tree.get_children():
-            tree.delete(item)
+        if clear:
+            for item in tree.get_children():
+                tree.delete(item)
         for row in rows:
             molecule_id = row.get("molecule_id", "")
             stage = str(row.get("stage", "s0"))
             job_id = str(row.get("job_id", ""))
             row_id = f"{batch_id}|{molecule_id}|{stage}"
+            if tree.exists(row_id):
+                tree.delete(row_id)
             tree.insert(
                 "", "end", iid=row_id,
                 values=(job_id, "", row.get("status", "UNKNOWN"), "", f"{batch_id}/{molecule_id}_{stage}",
@@ -3475,12 +3490,16 @@ class DFTGui:
         if not batch_ids:
             messagebox.showinfo("删除本地批次", "请先选择或输入要删除的批次 ID。")
             return
-        if any(not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?", value) for value in batch_ids):
+        if any(not valid_batch_id(value) for value in batch_ids):
             messagebox.showerror("删除本地批次", "批次 ID 格式无效。")
             return
         batch_root = (self._work_root() / "batches").resolve()
         targets = [batch_root / batch_id for batch_id in batch_ids]
-        if any(target.is_symlink() or target.resolve().parent != batch_root for target in targets):
+        if any(
+            target.is_symlink()
+            or not (target.resolve().parent == batch_root or target.resolve().parent.parent == batch_root)
+            for target in targets
+        ):
             messagebox.showerror("删除本地批次", "批次目录路径无效，已取消删除。")
             return
         existing = [target for target in targets if target.is_dir()]
@@ -3609,6 +3628,20 @@ class DFTGui:
         self.prepare_output_var.set(f"正在生成输入文件；目标目录：{output_root}")
 
         def finished(code: int, output: str) -> None:
+            if code == 0 and batch_id:
+                try:
+                    batch_snapshot = copy.deepcopy(config)
+                    batch_snapshot.pop("_work_root", None)
+                    batch_snapshot.get("remote", {}).pop("_password", None)
+                    batch_snapshot.get("remote", {}).pop("password", None)
+                    batch_snapshot["batch_csv"] = str(csv_path.resolve())
+                    selected_ids = [item for item in self.ids_var.get().replace(",", " ").split() if item]
+                    if selected_ids:
+                        batch_snapshot["batch_selected_ids"] = selected_ids
+                    output_root.mkdir(parents=True, exist_ok=True)
+                    dft_pipeline.write_json_atomic(output_root / "batch_config.json", batch_snapshot)
+                except (OSError, TypeError):
+                    pass
             self._refresh_results()
             self._refresh_batch_ids()
             self._refresh_selected_batch_state()
@@ -3795,76 +3828,15 @@ class DFTGui:
             os.startfile(path.parent)
 
     def _open_structure_preview(self, csv_path: Path, output_root: Path) -> None:
-        """Open generated structures in a local 3Dmol.js molecular viewer."""
-        try:
-            records = dft_pipeline.read_molecules(csv_path)
-            viewer_script = (APP_DIR / "vendor" / "3Dmol-min.js").read_text(encoding="utf-8")
-        except (dft_pipeline.PipelineError, OSError) as exc:
-            messagebox.showerror('结构预览', str(exc))
-            return
-        requested = {dft_pipeline.safe_id(value) for value in self.ids_var.get().replace(",", " ").split()}
-        records = [record for record in records if not requested or record["id"] in requested]
-        structures = []
-        failures = []
-        for record in records:
-            path = output_root / record["id"] / "initial.sdf"
-            try:
-                sdf = path.read_text(encoding="utf-8")
-            except OSError:
-                failures.append(record["id"])
-                continue
-            structures.append({"id": record["id"], "smiles": record["smiles"], "path": str(path), "sdf": sdf})
-        if not structures:
-            messagebox.showerror('结构预览', '无法载入以下分子结构：' + ", ".join(failures))
-            return
-        if failures:
-            self._append_log("Structure preview could not load: " + ", ".join(failures) + "\n")
-
-        payload = json.dumps(structures, ensure_ascii=False).replace("</", "<\\/")
-        html = """<!doctype html>
-<html><head><meta charset="utf-8"><title>DFT structure review</title>
-<style>
-html,body{height:100%;margin:0;background:#fffafd;color:#302731;font:14px 'Segoe UI',sans-serif;overflow:hidden}
-body{display:flex;flex-direction:column}.top{padding:12px 18px 8px;border-bottom:1px solid #e5c9d8;background:#fff}
-#title{font-size:18px;font-weight:700;color:#b42372}.meta{color:#705c68;margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#viewer{flex:1;min-height:300px;background:#fffafd}.bar{display:flex;gap:8px;align-items:center;padding:10px 18px;background:#fff;border-top:1px solid #e5c9d8}
-button{border:0;border-radius:4px;background:#b42372;color:#fff;padding:8px 13px;font-weight:600;cursor:pointer}button:hover{background:#d0448e}
-button.secondary{background:#f5dce9;color:#8c1b59}.counter{flex:1;text-align:center;color:#705c68;font-weight:600}
-</style></head><body><div class="top"><div id="title"></div><div id="meta" class="meta"></div></div>
-<div id="viewer"></div><div class="bar"><button id="prev">&#8592; 上一个</button><button id="next">下一个 &#8594;</button>
-<span id="counter" class="counter"></span><button id="ball" class="secondary">球棍</button><button id="stick" class="secondary">棍棒</button>
-<button id="space" class="secondary">空间填充</button><button id="reset" class="secondary">重置视角</button></div>
-<script>""" + viewer_script + """</script><script>
-const structures=""" + payload + """;let index=0,style='ball';
-const viewer=$3Dmol.createViewer('viewer',{backgroundColor:'#fffafd'});
-function render(){const s=structures[index];viewer.clear();viewer.addModel(s.sdf,'sdf');
-let atomStyle=style==='space'?{sphere:{scale:0.55}}:style==='stick'?{stick:{radius:0.16}}:{stick:{radius:0.18},sphere:{scale:0.28}};
-viewer.setStyle({},atomStyle);viewer.setStyle({elem:'H'},style==='space'?{sphere:{scale:0.35}}:{stick:{radius:0.10},sphere:{scale:0.20}});
-viewer.zoomTo();viewer.render();document.getElementById('title').textContent=s.id;
-document.getElementById('meta').textContent='SMILES: '+s.smiles+'  |  SDF: '+s.path;
-document.getElementById('counter').textContent=(index+1)+' / '+structures.length;}
-function step(n){index=(index+n+structures.length)%structures.length;render()}
-document.getElementById('prev').onclick=()=>step(-1);document.getElementById('next').onclick=()=>step(1);
-document.getElementById('ball').onclick=()=>{style='ball';render()};document.getElementById('stick').onclick=()=>{style='stick';render()};
-document.getElementById('space').onclick=()=>{style='space';render()};document.getElementById('reset').onclick=()=>{viewer.zoomTo();viewer.render()};
-document.addEventListener('keydown',e=>{if(e.key==='ArrowLeft')step(-1);if(e.key==='ArrowRight')step(1)});render();
-</script></body></html>"""
-        preview_dir = Path(tempfile.mkdtemp(prefix="dft_structure_preview_"))
-        index_path = preview_dir / "index.html"
-        index_path.write_text(html, encoding="utf-8")
-        self.structure_preview_html_path = index_path
-        try:
-            opened = webbrowser.open_new(index_path.as_uri())
-            if not opened:
-                messagebox.showinfo('结构预览', f"无法启动独立查看窗口：\n{index_path}")
-        except Exception as exc:
-            messagebox.showerror('结构预览', f"无法打开本地分子查看器：\n{exc}\n\n{index_path}")
-
-    def _open_structure_preview(self, csv_path: Path, output_root: Path) -> None:
         """Launch a native pywebview window containing the local 3Dmol viewer."""
         try:
             records = dft_pipeline.read_molecules(csv_path)
-            viewer_script = (APP_DIR / "vendor" / "3Dmol-min.js").read_text(encoding="utf-8")
+            viewer_candidates = (
+                APP_DIR / "vendor" / "3Dmol-min.js",
+                PROJECT_DIR / "dft_pipeline_gui" / "vendor" / "3Dmol-min.js",
+            )
+            viewer_path = next((p for p in viewer_candidates if p.is_file()), viewer_candidates[0])
+            viewer_script = viewer_path.read_text(encoding="utf-8")
         except (dft_pipeline.PipelineError, OSError) as exc:
             messagebox.showerror('结构预览', str(exc))
             return
@@ -4016,7 +3988,8 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
         prompt = f"将 {titles[stage]} 输入文件上传到当前配置的 LSF 集群并提交吗？"
         selected_ids = [value for value in self.ids_var.get().replace(",", " ").split()]
         dependency = {
-            "sp": "opt", "s0_sp": "s0_opt", "ox_sp": "ox_opt",
+            "sp": "opt", "ox_opt": "s0_opt", "red_opt": "s0_opt",
+            "s0_sp": "s0_opt", "ox_sp": "ox_opt",
             "red_sp": "red_opt", "td": "s0_opt",
         }.get(stage)
         if dependency:
@@ -4050,7 +4023,7 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
         if force:
             ids.append("--force")
         self._start_task(
-            '上传并提交 ',
+            f'上传并提交 {titles.get(stage, stage)}',
             lambda: self._submit_stage_worker(config, stage, scope, ids, previous_jobs),
             self._after_stage_submission,
         )
@@ -4073,11 +4046,6 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
             return
 
         def query_and_collect() -> tuple[int, str]:
-            status_code, status_output = self._run_pipeline(
-                config, "status", "--stage", stage, *scope, *ids, "--json"
-            )
-            if status_code != 0:
-                return status_code, "状态查询失败：\n" + status_output
             collect_code, collect_output = self._run_pipeline(
                 config,
                 "collect",
@@ -4087,8 +4055,9 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
                 *ids,
                 "--finished-only",
                 "--only-new",
+                "--refresh-status",
             )
-            transcript = "Status:\n" + status_output + "\nCollection:\n" + collect_output
+            transcript = "Status & Collection:\n" + collect_output
             if collect_code != 0:
                 return collect_code, transcript
             summary_code, summary_output = self._run_pipeline(config, "summarize", *scope)
@@ -4098,7 +4067,7 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
             return 0, transcript
 
         self._start_task(
-            ' Gaussian 结果',
+            '回收 Gaussian 结果',
             query_and_collect,
             lambda *_: (self._refresh_results(), self._refresh_selected_batch_state()),
         )
@@ -4107,7 +4076,6 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
         if code != 0:
             return
         self._refresh_selected_batch_state()
-        self.refresh_jobs()
         if '没有需要提交的新作业。' in output or re.search(r"(?m)^skip\s+\S+:", output):
             messagebox.showinfo(
                 "Gaussian 作业提交",
@@ -4207,7 +4175,7 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
         batch_id = self.batch_id_var.get().strip()
         if not batch_id:
             return []
-        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,98}[A-Za-z0-9])?", batch_id):
+        if not valid_batch_id(batch_id):
             raise ValueError('批次 ID 只能包含字母、数字、点、下划线和连字符。')
         batch_root = self._work_root() / "batches" / batch_id
         if not allow_new_batch and not (batch_root / ".pipeline_state.json").is_file():
@@ -4286,13 +4254,17 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
         if not ids:
             messagebox.showinfo("取消作业", "请先选择一个或多个作业。")
             return
+        invalid = [item for item in ids if not re.fullmatch(r"[1-9]\d*(?:\[[^\]]+\])?", item)]
+        if invalid:
+            messagebox.showerror("取消作业", "拒绝取消非法作业编号：" + ", ".join(invalid))
+            return
         if not messagebox.askyesno("确认取消", "确定取消所选 LSF 作业吗？\n\n" + ", ".join(ids)):
             return
         config = self._config_for_action(require_auth=True)
         if config is None:
             return
         quoted = " ".join(shlex.quote(item) for item in ids)
-        self._start_task("取消所选作业", lambda: self._remote_tuple(config, f"bkill {quoted}", 45), lambda code, _: self.refresh_jobs() if code == 0 else None)
+        self._start_task("取消所选作业", lambda: self._remote_tuple(config, f"bkill {quoted}", 45), lambda code, _: self._refresh_selected_batch_state() if code == 0 else None)
 
     def _work_root(self) -> Path:
         path = Path(self.work_root_var.get()).expanduser()
@@ -4304,11 +4276,8 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
     def _result_location(self, relative: str) -> tuple[str, str]:
         parts = PurePosixPath(relative.replace("\\", "/")).parts
         if parts and parts[0] == "batches" and len(parts) >= 4:
-            molecule_parts = list(parts[2:])
-            if molecule_parts and molecule_parts[0] == "collected":
-                molecule_parts.pop(0)
-            molecule_id = molecule_parts[0] if len(molecule_parts) >= 2 else ""
-            filename = PurePosixPath(molecule_parts[-1]).stem if molecule_parts else ""
+            batch_id, molecule_id = batch_result_location(parts)
+            filename = PurePosixPath(parts[-1]).stem
         elif len(parts) >= 2:
             molecule_id = parts[0]
             filename = PurePosixPath(parts[-1]).stem
@@ -4317,7 +4286,7 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
         if filename in {*dft_pipeline.FREE_ENERGY_STAGES, "s0", "opt", "sp", "td", dft_pipeline.FREE_ENERGY_INTEGRATED_STAGE}:
             return molecule_id, filename
         if filename.isdigit() and len(parts) >= 4 and parts[0] == "batches":
-            batch_id = parts[1]
+            batch_id, molecule_id = batch_result_location(parts)
             try:
                 state = load_json(self._work_root() / "batches" / batch_id / ".pipeline_state.json")
                 stages = state.get("jobs", {}).get(molecule_id, {})
@@ -4337,6 +4306,8 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
         selected_extension = RESULT_FILTERS.get(self.result_type_var.get())
         for iid, entry in getattr(self, "remote_result_entries", {}).items():
             relative = str(entry["relative"])
+            if is_xtb_result(relative):
+                continue
             if selected_extension and PurePosixPath(relative).suffix.lower() != selected_extension:
                 continue
             molecule_id, stage = self._result_location(relative)
@@ -4418,6 +4389,8 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
                 relative_path = PurePosixPath(relative)
                 if not relative or relative_path.is_absolute() or ".." in relative_path.parts:
                     continue
+                if is_xtb_result(relative):
+                    continue
                 path = Path(relative_path)
                 if path.suffix.lower() not in extensions:
                     continue
@@ -4452,12 +4425,19 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
 
         self._start_task("扫描集群结果文件", worker, on_done)
 
-    def _download_entries(self, entries: list[dict[str, object]], config: dict | None = None, progress_callback=None) -> list[Path]:
+    def _download_entries(
+        self, entries: list[dict[str, object]], config: dict | None = None,
+        progress_callback=None, *, work_root: Path | None = None,
+    ) -> list[Path]:
+        resolved_root = work_root.resolve() if work_root is not None else self._work_root().resolve()
         with cluster_access.connection_scope(config or {}):
-            return self._download_entries_scoped(entries, config, progress_callback)
+            return self._download_entries_scoped(entries, config, progress_callback, work_root=resolved_root)
 
-    def _download_entries_scoped(self, entries: list[dict[str, object]], config: dict | None = None, progress_callback=None) -> list[Path]:
-        work_root = self._work_root().resolve()
+    def _download_entries_scoped(
+        self, entries: list[dict[str, object]], config: dict | None = None,
+        progress_callback=None, *, work_root: Path | None = None,
+    ) -> list[Path]:
+        work_root = work_root.resolve() if work_root is not None else self._work_root().resolve()
         downloaded: list[Path] = []
         entry_sizes = []
         for entry in entries:
@@ -4534,12 +4514,13 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
         config = self._config_for_action(require_auth=True) if needs_remote else None
         if needs_remote and config is None:
             return
+        work_root = self._work_root().resolve()
 
         def worker():
             def report(transferred, total_bytes, filename, file_index, file_count):
                 self.messages.put(("results_download_progress", transferred, total_bytes, filename, file_index, file_count))
 
-            paths = self._download_entries(entries, config, report)
+            paths = self._download_entries(entries, config, report, work_root=work_root)
             return 0, "Downloaded/copied " + str(len(paths)) + " file(s):\n" + "\n".join(map(str, paths))
 
         self._start_task('下载所选文件到分子目录', worker,
@@ -4586,9 +4567,13 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
         config = self._config_for_action(require_auth=True) if needs_remote else None
         if needs_remote and config is None:
             return
+        work_root = self._work_root().resolve()
 
         def worker():
-            paths = self._download_entries(gaussian_entries, config) if needs_remote else [Path(entry["path"]) for entry in gaussian_entries]
+            paths = (
+                self._download_entries(gaussian_entries, config, work_root=work_root)
+                if needs_remote else [Path(entry["path"]) for entry in gaussian_entries]
+            )
             for path in paths:
                 subprocess.Popen([str(executable), str(path)], cwd=str(path.parent), close_fds=True)
             return 0, "已用 GaussView 打开：\n" + "\n".join(map(str, paths))
@@ -4627,34 +4612,38 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
         config = self._config_for_action(require_auth=True) if needs_remote else None
         if needs_remote and config is None:
             return
+        work_root = self._work_root().resolve()
+        remote_entries_snapshot = list(self.remote_result_entries.values())
 
         def worker():
             warnings = []
             with cluster_access.connection_scope(config or {}):
-                gaussian_paths = self._download_entries(entries, config) if needs_remote else [Path(entry["path"]) for entry in entries]
-                lsf_paths = associated_local_lsf_paths(gaussian_paths, self._work_root())
+                gaussian_paths = (
+                    self._download_entries(entries, config, work_root=work_root)
+                    if needs_remote else [Path(entry["path"]) for entry in entries]
+                )
+                lsf_paths = associated_local_lsf_paths(gaussian_paths, work_root)
                 if needs_remote:
                     lsf_entries = associated_remote_lsf_entries(
-                        entries, list(self.remote_result_entries.values()), self._work_root()
+                        entries, remote_entries_snapshot, work_root
                     )
                     try:
-                        lsf_paths += self._download_entries(lsf_entries, config) if lsf_entries else []
+                        lsf_paths += self._download_entries(lsf_entries, config, work_root=work_root) if lsf_entries else []
                     except Exception as exc:
                         warnings.append(f"LSF 日志回收失败；保留 Gaussian summary，缺失用时留空：{exc}")
-                        lsf_paths += associated_local_lsf_paths(gaussian_paths, self._work_root())
+                        lsf_paths += associated_local_lsf_paths(gaussian_paths, work_root)
             paths = list(dict.fromkeys([*gaussian_paths, *lsf_paths]))
-            rows = gaussian_summary_rows(paths, self._work_root())
+            rows = gaussian_summary_rows(paths, work_root)
             if not rows:
                 raise RuntimeError("所选文件中没有可解析的 Gaussian 输出数据。")
-            work_root = self._work_root().resolve()
             batch_ids = set()
             for path in paths:
                 try:
                     relative = path.resolve().relative_to(work_root)
                 except ValueError:
                     continue
-                if len(relative.parts) >= 2 and relative.parts[0] == "batches":
-                    batch_ids.add(relative.parts[1])
+                if len(relative.parts) >= 4 and relative.parts[0] == "batches":
+                    batch_ids.add(batch_result_location(relative.parts)[0])
                 else:
                     batch_ids.add("")
             output_folder = work_root / "batches" / next(iter(batch_ids)) if len(batch_ids) == 1 and "" not in batch_ids else work_root
@@ -4694,14 +4683,21 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
             config = self._config_for_action(require_auth=True)
             if config is None:
                 return
+            work_root = self._work_root().resolve()
 
             def worker():
-                path = self._download_entries([entry], config)[0]
-                os.startfile(path)
-                return 0, f"Opened {path}"
+                path = self._download_entries([entry], config, work_root=work_root)[0]
+                return 0, str(path)
 
-            self._start_task('下载并打开所选结果', worker,
-                             lambda code, output: (self._append_log(output + "\n"), self._refresh_results()) if code == 0 else None)
+            def on_opened(code: int, output: str) -> None:
+                if code == 0:
+                    path = Path(output.strip())
+                    if path.is_file():
+                        os.startfile(path)
+                    self._append_log(f"Opened {path}\n")
+                    self._refresh_results()
+
+            self._start_task('下载并打开所选结果', worker, on_opened)
         else:
             path = Path(entry["path"])
             if path.is_file():
@@ -4737,7 +4733,20 @@ document.getElementById('ball').onclick=()=>{style='ball';render()};document.get
         self._start_task('查看远程工作目录', lambda: self._remote_tuple(config, f"ls -la -- {remote_expr}", 30))
 
     def _close(self) -> None:
+        self.xtb_cancel_event.set()
         self.batch_stop_event.set()
+        preview_proc = getattr(self, "structure_preview_process", None)
+        if preview_proc is not None and preview_proc.poll() is None:
+            try:
+                preview_proc.terminate()
+            except OSError:
+                pass
+        if getattr(self, "multiwfn_poll_after", None) is not None:
+            try:
+                self.root.after_cancel(self.multiwfn_poll_after)
+            except Exception:
+                pass
+            self.multiwfn_poll_after = None
         if self.multiwfn_job is not None:
             # The detached worker intentionally outlives this window. Its
             # progress file, aggregate results, and log remain in task_dir.

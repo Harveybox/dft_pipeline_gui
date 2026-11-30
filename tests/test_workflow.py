@@ -343,12 +343,22 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("0 1", generated["s0_opt"])
         self.assertIn("1 2", generated["ox_opt"])
         self.assertIn("-1 2", generated["red_opt"])
+        self.assertIn("%oldchk=s0_opt.chk", generated["ox_opt"])
+        self.assertIn("%oldchk=s0_opt.chk", generated["red_opt"])
+        self.assertIn("Geom=Check", generated["ox_opt"])
+        self.assertIn("Geom=Check", generated["red_opt"])
+        self.assertNotIn("Geom=AllCheck", generated["ox_opt"])
+        self.assertNotIn("Geom=AllCheck", generated["red_opt"])
+        self.assertNotIn("Geom=Connectivity", generated["ox_opt"])
+        self.assertNotIn("Geom=Connectivity", generated["red_opt"])
         self.assertIn("%oldchk=s0_opt.chk", generated["s0_sp"])
         self.assertIn("%oldchk=ox_opt.chk", generated["ox_sp"])
         self.assertIn("%oldchk=red_opt.chk", generated["red_sp"])
         self.assertIn("%oldchk=s0_opt.chk", generated["td"])
         self.assertIn("TD=(Triplets,NStates=6)", generated["td"])
         self.assertNotIn("%oldchk", generated["s0_opt"])
+        self.assertIn('PARENT_CHK=$(awk', p.render_lsf("ox_opt", "Dye", self.config))
+        self.assertIn('PARENT_CHK=$(awk', p.render_lsf("red_opt", "Dye", self.config))
         self.assertIn('formchk "$CHK" "$FCHK" || exit 1', p.render_lsf("ox_sp", "Dye", self.config))
         td_lsf = p.render_lsf("td", "Dye", self.config, dependency_job_id="1234")
         self.assertIn('#BSUB -w "done(1234)"', td_lsf)
@@ -1018,9 +1028,9 @@ class WorkflowTests(unittest.TestCase):
 
     def test_workflow_controller_encodes_seven_jobs_and_lsf_dependencies(self):
         generated = p.render_dependency_workflow_lsf(["PT-5"])
-        self.assertIn("#BSUB -n 40", generated)
-        self.assertIn('#BSUB -R "span[ptile=40]"', generated)
-        self.assertNotIn("#BSUB -n 1", generated)
+        self.assertIn("#BSUB -n 1", generated)
+        self.assertNotIn("#BSUB -n 40", generated)
+        self.assertNotIn("ptile=40", generated)
         self.assertEqual(generated.count("submit_stage "), 7)
         self.assertIn('ox_opt=$(submit_stage ox_opt "$s0_opt")', generated)
         self.assertIn('red_opt=$(submit_stage red_opt "$s0_opt")', generated)
@@ -1493,8 +1503,65 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(rows[3]["total_workflow_wall_time"], "00:15:00")
         self.assertNotEqual(rows[3]["Eox_DeltaG_eV"], "")
         self.assertNotEqual(rows[3]["Ered_DeltaG_eV"], "")
-        self.assertNotEqual(rows[3]["Eox_S0_eV"], "")
-        self.assertNotEqual(rows[3]["Ered_T1_eV"], "")
+        values=rows[3]
+        expected_ox=.71*p.HARTREE_TO_EV-4.429
+        expected_red=.08*p.HARTREE_TO_EV-4.429
+        self.assertAlmostEqual(float(values["Eox_S0_V"]), expected_ox)
+        self.assertAlmostEqual(float(values["Ered_S0_V"]), expected_red)
+        self.assertAlmostEqual(float(values["Eox_S1_V"]), expected_ox-2.1)
+        self.assertAlmostEqual(float(values["Eox_T1_V"]), expected_ox-1.3)
+        self.assertAlmostEqual(float(values["Ered_S1_V"]), expected_red+2.1)
+        self.assertAlmostEqual(float(values["Ered_T1_V"]), expected_red+1.3)
+        self.assertLess(float(values["Ered_S0_V"]),0)
+        self.assertEqual(values["potential_reference"],"甘汞电极")
+        self.assertEqual(list(values)[-6:],["Eox_S0_V","Eox_S1_V","Eox_T1_V","Ered_S0_V","Ered_S1_V","Ered_T1_V"])
+        self.assertNotIn("Eox_S0_eV",values)
+        self.assertTrue((directory/"results_brief_methods.txt").is_file())
+        # Orbitals must have no effect, and an incomplete charged-state run
+        # must never fall back to -LUMO to fill its missing potential.
+        red_output=molecule/"red_sp.out"
+        red_output.write_text(sp_output(-100.6,-9,-8)+"Error termination\n",encoding="utf-8")
+        report=p.summarize_batch_brief("brief_batch",self.config)
+        with report.open(encoding="utf-8-sig",newline="") as handle:
+            incomplete=list(csv.DictReader(handle))[3]
+        self.assertEqual(incomplete["Ered_S0_V"],"")
+        self.assertEqual(incomplete["Ered_S1_V"],"")
+        self.assertAlmostEqual(float(incomplete["Eox_S0_V"]),expected_ox)
+
+    def test_free_energy_potential_sign_reference_and_missing_states(self):
+        ev=p.HARTREE_TO_EV
+        values=p.free_energy_redox_values(-100,-100+5/ev,-100-3/ev,2,1,4.429)
+        self.assertAlmostEqual(values["Eox_S0_V"],.571)
+        self.assertAlmostEqual(values["Ered_S0_V"],-1.429)
+        self.assertAlmostEqual(values["Ered_S1_V"],.571)
+        # Reduction can be positive for a sufficiently strong electron acceptor.
+        strong=p.free_energy_redox_values(-100,None,-100-5/ev,None,1,4.429)
+        self.assertAlmostEqual(strong["Ered_S0_V"],.571)
+        self.assertIsNone(strong["Eox_S0_V"])
+        self.assertIsNone(strong["Ered_S1_V"])
+        changed=p.free_energy_redox_values(-100,-100+5/ev,-100-3/ev,2,1,4.0)
+        self.assertAlmostEqual(changed["Ered_S0_V"]-values["Ered_S0_V"],.429)
+        self.assertIsNone(p.free_energy_redox_values(None,-99,-101,2,1,4.429)["Ered_S0_V"])
+        for invalid in ("NaN","inf",-1,True):
+            with self.assertRaises(p.PipelineError):
+                p.redox_reference({"redox_potentials":{"reference_absolute_potential_V":invalid}})
+
+    def test_gui_potential_reference_settings_roundtrip(self):
+        from tkinter import Tk
+        root=Tk();root.withdraw();self.addCleanup(root.destroy)
+        gui=dft_gui.DFTGui(root)
+        self.assertEqual(gui.redox_reference_name_var.get(),"甘汞电极")
+        self.assertEqual(float(gui.redox_reference_V_var.get()),4.429)
+        gui.redox_reference_name_var.set("用户参比")
+        gui.redox_reference_V_var.set("4.1")
+        collected=gui._collect_config()
+        self.assertEqual(collected["redox_potentials"],{
+            "reference_electrode":"用户参比","reference_absolute_potential_V":4.1,
+        })
+        gui.config=collected
+        gui._load_vars()
+        self.assertEqual(gui.redox_reference_name_var.get(),"用户参比")
+        self.assertEqual(float(gui.redox_reference_V_var.get()),4.1)
 
     def test_brief_summary_prefers_new_main_batch_outputs_over_legacy_collected_files(self):
         directory = self.make_state(batch="new_outputs_win")
@@ -3090,7 +3157,8 @@ class WorkflowTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertFalse(gui.busy)
 
-        self.assertEqual([command for command, _ in calls], ["status", "collect", "summarize"])
+        self.assertEqual([command for command, _ in calls], ["collect", "summarize"])
+        self.assertIn("--refresh-status", calls[0][1])
         self.assertTrue(all("--batch-id" not in args for _, args in calls))
 
     def test_gui_stage_submission_forces_explicit_retry_of_recorded_job(self):
@@ -3280,6 +3348,118 @@ class WorkflowTests(unittest.TestCase):
         with patch.object(cluster_access, "unprotect_password", return_value="unit-test-password"):
             loaded = p.load_config(path)
         self.assertEqual(loaded["remote"]["_password"], "unit-test-password")
+
+    def test_multiwfn_pair_rejects_mismatched_stage_or_cross_molecule_generic_stem(self):
+        mol_a = self.root / "MolA"
+        mol_b = self.root / "MolB"
+        mol_a.mkdir()
+        mol_b.mkdir()
+        td_out = mol_a / "td.out"
+        s0_fchk = mol_a / "s0_opt.fchk"
+        other_td_fchk = mol_b / "td.fchk"
+        for f in (td_out, s0_fchk, other_td_fchk):
+            f.write_text("placeholder", encoding="utf-8")
+        # Must NOT pair td.out with s0_opt.fchk in same directory
+        pairs, u_out, u_fchk = p.pair_multiwfn_files([td_out], [s0_fchk])
+        self.assertEqual(pairs, [])
+        self.assertEqual(u_out, [td_out.resolve()])
+        self.assertEqual(u_fchk, [s0_fchk.resolve()])
+        # Must NOT pair MolA/td.out with MolB/td.fchk
+        pairs2, u_out2, u_fchk2 = p.pair_multiwfn_files([td_out], [other_td_fchk])
+        self.assertEqual(pairs2, [])
+        self.assertEqual(u_out2, [td_out.resolve()])
+        self.assertEqual(u_fchk2, [other_td_fchk.resolve()])
+
+    def test_summarize_batch_brief_supports_integrated_output_and_reports_issues(self):
+        directory = self.make_state(batch="int_brief")
+        mol = directory / "PT-5"
+        mol.mkdir(parents=True, exist_ok=True)
+        integrated = (
+            " %chk=s0_opt.chk\n Optimization completed.\n"
+            " Frequencies -- 100.0 200.0\n Thermal correction to Gibbs Free Energy= 0.10\n"
+            " Elapsed time: 0 days 0 hours 10 minutes 0.0 seconds.\n"
+            " Normal termination of Gaussian 16 at Mon Nov 30 10:00:00 2026.\n"
+            " %chk=s0_sp.chk\n SCF Done:  E(RM062X) =  -100.5000\n"
+            " Elapsed time: 0 days 0 hours 2 minutes 0.0 seconds.\n"
+            " Normal termination of Gaussian 16 at Mon Nov 30 10:02:00 2026.\n"
+            " %chk=ox_opt.chk\n Error termination via Lnk1e\n"
+            " %chk=red_opt.chk\n Optimization completed.\n"
+            " Frequencies -- 90.0 180.0\n Thermal correction to Gibbs Free Energy= 0.11\n"
+            " Elapsed time: 0 days 0 hours 8 minutes 0.0 seconds.\n"
+            " Normal termination of Gaussian 16 at Mon Nov 30 10:15:00 2026.\n"
+            " %chk=red_sp.chk\n SCF Done:  E(UM062X) =  -100.6500\n"
+            " Elapsed time: 0 days 0 hours 3 minutes 0.0 seconds.\n"
+            " Normal termination of Gaussian 16 at Mon Nov 30 10:18:00 2026.\n"
+            " %chk=td.chk\n Excited State   1: Singlet-A 2.5000 eV\n"
+            " Excited State   2: Triplet-A 1.8000 eV\n"
+            " Elapsed time: 0 days 0 hours 5 minutes 0.0 seconds.\n"
+            " Normal termination of Gaussian 16 at Mon Nov 30 10:23:00 2026.\n"
+        )
+        (mol / "free_energy_all.out").write_text(integrated, encoding="utf-8")
+        report = p.summarize_batch_brief("int_brief", self.config)
+        with report.open(encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        by_state = {row["state"]: row for row in rows}
+        self.assertAlmostEqual(float(by_state["S0"]["corrected_free_energy_hartree"]), -100.40)
+        self.assertEqual(by_state["S0"]["optimization_source"], "free_energy_all")
+        self.assertEqual(by_state["S0"]["S1_eV"], "2.5")
+        self.assertEqual(by_state["S0"]["T1_eV"], "1.8")
+        self.assertIn("ox_opt", by_state["Ox"]["issue_note"])
+        self.assertEqual(by_state["电位结果"]["Eox_S0_V"], "")
+        self.assertNotEqual(by_state["电位结果"]["Ered_S0_V"], "")
+        self.assertIn("ox_opt", by_state["电位结果"]["issue_note"])
+        self.assertEqual(list(by_state["电位结果"])[-6:], ["Eox_S0_V", "Eox_S1_V", "Eox_T1_V", "Ered_S0_V", "Ered_S1_V", "Ered_T1_V"])
+
+    def test_cancel_rejects_job_id_zero(self):
+        directory = self.make_state(batch="cancel_guard")
+        state_path = directory / ".pipeline_state.json"
+        state = p.read_state(state_path)
+        state["jobs"]["PT-5"] = {"s0_opt": {"job_id": "0"}}
+        p.write_state(state_path, state)
+        args = argparse.Namespace(batch_id="cancel_guard", ids=None, stage="all")
+        with patch.object(p, "require_transport"), self.assertRaises(p.PipelineError):
+            p.cancel(args, self.config)
+
+    def test_unrestricted_preserves_r_functionals_and_parses_spin_contamination_and_beta_orbitals(self):
+        import redox_experiment
+        self.assertEqual(redox_experiment._unrestricted("revPBE"), "UrevPBE")
+        self.assertEqual(redox_experiment._unrestricted("r2SCAN"), "Ur2SCAN")
+        self.assertEqual(redox_experiment._unrestricted("rCAM-B3LYP"), "UrCAM-B3LYP")
+        self.assertEqual(redox_experiment._unrestricted("RB3LYP"), "UB3LYP")
+        self.assertEqual(redox_experiment._unrestricted("ROB3LYP"), "UB3LYP")
+        self.assertEqual(redox_experiment._unrestricted("UB3LYP"), "UB3LYP")
+
+        open_shell = self.root / "ox_sp.out"
+        open_shell.write_text(
+            " SCF Done:  E(UM062X) =  -100.2000\n"
+            " Annihilation of the first spin contaminant:\n"
+            " S**2 before annihilation     1.1200,   after     0.9600\n"
+            " Alpha  occ. eigenvalues --  -0.30000 -0.25000\n"
+            " Alpha virt. eigenvalues --  -0.02000  0.05000\n"
+            " Beta   occ. eigenvalues --  -0.31000 -0.26000\n"
+            " Beta  virt. eigenvalues --  -0.18000  0.04000\n"
+            " Normal termination of Gaussian 16 at Mon Nov 30 12:00:00 2026.\n",
+            encoding="utf-8",
+        )
+        parsed = p.parse_gaussian_output(open_shell)
+        self.assertAlmostEqual(parsed["s2_after_annihilation"], 0.96)
+        self.assertAlmostEqual(parsed["beta_lumo_hartree"], -0.18)
+        self.assertAlmostEqual(parsed["lumo_hartree"], -0.18)
+        warning = p._spin_contamination_warning("ox_sp", parsed)
+        self.assertIn("自旋污染告警", warning)
+        self.assertIn("0.960", warning)
+
+    def test_read_molecules_accepts_charge_ground_and_mult_ground_columns(self):
+        csv_path = self.root / "ground_cols.csv"
+        csv_path.write_text(
+            "id,smiles,charge_ground,mult_ground,mult_oxidized,mult_reduced\n"
+            "M1,[NH4+],1,1,2,2\n",
+            encoding="utf-8",
+        )
+        records = p.read_molecules(csv_path)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["charge"], 1)
+        self.assertEqual(records[0]["multiplicity"], 1)
 
 
 if __name__ == "__main__":

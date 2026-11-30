@@ -119,9 +119,18 @@ def solvent_settings(config: dict) -> dict:
 
 
 def _unrestricted(method: str) -> str:
-    if method[:1].upper() == "U":
-        return method
-    return "U" + (method[1:] if method[:1].upper() == "R" else method)
+    """Prefix U for open-shell Gaussian methods without mangling r2SCAN/revPBE/rCAM-B3LYP."""
+    cleaned = method.strip()
+    if not cleaned or cleaned[:1].upper() == "U":
+        return cleaned
+    lowered = cleaned.lower()
+    # Only strip a leading restricted-wavefunction prefix like RB3LYP/RM062X/RHF/ROHF,
+    # never functional names that intrinsically start with 'r' (revPBE, r2SCAN, rCAM-B3LYP, etc.).
+    if lowered.startswith("ro") and len(cleaned) > 2:
+        return "U" + cleaned[2:]
+    if cleaned.startswith("R") and not lowered.startswith(("rev", "r2", "rcam", "rsh", "rpbe", "rtpss")):
+        return "U" + cleaned[1:]
+    return "U" + cleaned
 
 
 def render_input(record: dict, xyz: str, config: dict, route: str, state: str, stem: str,
@@ -225,9 +234,9 @@ def prepare(args: argparse.Namespace, config: dict) -> None:
             if args.source == "local":
                 if not args.source_dir:
                     raise p.PipelineError("复用本地结构时，请选择含分子目录的来源目录。")
-                candidates = [Path(args.source_dir) / record["id"] / name for name in ("opt.out", "s0.out")]
+                candidates = [Path(args.source_dir) / record["id"] / name for name in ("s0_opt.out", "opt.out", "s0.out")]
                 if len(records) == 1:
-                    candidates += [Path(args.source_dir) / name for name in ("opt.out", "s0.out")]
+                    candidates += [Path(args.source_dir) / name for name in ("s0_opt.out", "opt.out", "s0.out")]
                 errors = []
                 for candidate in candidates:
                     try:
@@ -659,13 +668,21 @@ def cancel(args: argparse.Namespace, config: dict) -> None:
     target = {key: config.get("remote", {}).get(key, "") for key in ("host", "user", "port")}
     if state.get("remote_root") != expected or state.get("target") != target:
         raise p.PipelineError("请恢复该实验原来的集群设置后再取消。")
-    for job in state["jobs"].values():
-        if job.get("status") not in {"DONE", "EXIT", "ZOMBI", "CANCELLED"}:
-            result = p.run_remote(config, "bkill " + shlex.quote(str(job["job_id"])))
-            if result.returncode:
-                raise p.PipelineError(result.stderr or result.stdout or "取消作业失败。")
+    active_jobs = [
+        job for job in state["jobs"].values()
+        if job.get("status") not in {"DONE", "EXIT", "ZOMBI", "CANCELLED"} and job.get("job_id")
+    ]
+    job_ids = list(dict.fromkeys(str(job["job_id"]) for job in active_jobs))
+    invalid = [jid for jid in job_ids if not re.fullmatch(r"[1-9]\d*", jid)]
+    if invalid:
+        raise p.PipelineError("拒绝取消非法 LSF 作业编号：" + ", ".join(invalid))
+    if job_ids:
+        result = p.run_remote(config, "bkill " + " ".join(shlex.quote(jid) for jid in job_ids))
+        if result.returncode:
+            raise p.PipelineError(result.stderr or result.stdout or "取消作业失败。")
+        for job in active_jobs:
             job["status"] = "CANCELLED"
-            p.write_json_atomic(root / "state.json", state)
+        p.write_json_atomic(root / "state.json", state)
     summarize(config, args.batch_id)
     print("已取消该实验批次尚未完成的作业。")
 
